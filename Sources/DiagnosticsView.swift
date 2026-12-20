@@ -1,6 +1,7 @@
 import Network
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// The reachability of the phone's own network, from NWPathMonitor: satisfied means some
 /// interface (cellular counts) can reach the internet.
@@ -58,13 +59,17 @@ struct DiagnosticsView: View {
     /// The internet probe's result: nil until run, then what Apple's page answered.
     @State private var probe: Bool?
     @State private var probing = false
+    /// When a counter row or Copy all was last copied, for the "Copied" line.
+    @State private var copiedAt: Date?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var checks: [Check] {
         var out: [Check] = []
         // The hotspot interface: present only while Personal Hotspot is on.
-        if let address = model.boundHost {
-            out.append(Check(title: "Personal Hotspot", level: .ok, detail: "On, this iPhone is \(address)"))
-        } else if Interfaces.hotspotAddress() != nil {
+        if let address = model.boundHost, model.running {
+            let also = model.boundHosts.count > 1 ? " and \(Hotspot.host)" : ""
+            out.append(Check(title: "Personal Hotspot", level: .ok, detail: "On, this iPhone is \(address)\(also)"))
+        } else if Interfaces.hotspotAddress(in: Interfaces.addresses()) != nil {
             out.append(Check(title: "Personal Hotspot", level: .warning, detail: "On, but Ferry hasn't bound to it yet"))
         } else {
             out.append(Check(title: "Personal Hotspot", level: .failed, detail: "Off. Turn on Personal Hotspot and allow others to join."))
@@ -95,8 +100,9 @@ struct DiagnosticsView: View {
         default:
             out.append(Check(title: "Internet", level: .warning, detail: "Checking…"))
         }
-        // Keep-alive.
-        out.append(model.keepAliveActive
+        // Keep-alive: sounding, not merely started. A started player that a
+        // call or a media reset silenced keeps nothing running.
+        out.append(model.keepAliveSounding
             ? Check(title: "Keep-alive", level: .ok, detail: "The silent sound is playing, so iOS keeps Ferry running")
             : Check(title: "Keep-alive", level: .warning, detail: "Not playing. Ferry may be suspended when the hotspot is idle."))
         // Battery.
@@ -134,13 +140,21 @@ struct DiagnosticsView: View {
             let mark = switch check.level { case .ok: "OK"; case .warning: "WARNING"; case .failed: "FAILED" }
             return "[\(mark)] \(check.title): \(check.detail)"
         }
-        return (["Ferry diagnostics | \(Format.dateTime(Date()))",
+        // The shared copy is redacted: hotspot addresses shortened, keys out, so it can go
+        // into a public bug report. The screen itself shows the full addresses.
+        let counters = Diagnostics.all(
+            Diagnostics.sections(model.serverDiagnostics, sharing: model.sharing),
+            header: "Server counters")
+        return LogRedaction.redact((["Ferry diagnostics | \(Format.dateTime(Date()))",
                  "Sharing: \(model.sharing ? "yes" : "no") · \(model.wireGuardConnected.count) devices connected",
-                 "Today: \(Format.bytes(model.usage.todayTotal().total)) · Session: \(Format.bytes(model.usage.sessionTotal().total))"]
-            + lines).joined(separator: "\n")
+                 "Today: \(Format.bytes(model.usageTodayTotal.total)) · Session: \(Format.bytes(model.usage.sessionTotal().total))"]
+            + lines + [counters]).joined(separator: "\n"))
     }
 
     var body: some View {
+        // The counters change at most once a second, here. Each value animates only
+        // when it changed.
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
         List {
             Section {
                 ForEach(checks, id: \.title) { check in
@@ -156,7 +170,33 @@ struct DiagnosticsView: View {
                     }
                 }
             }
+            ForEach(Diagnostics.sections(model.serverDiagnostics, sharing: model.sharing)) { section in
+                Section {
+                    ForEach(section.rows) { counterRow($0) }
+                } header: {
+                    Text(section.title)
+                } footer: {
+                    if !section.footer.isEmpty {
+                        Text(section.footer)
+                            .accessibilityIdentifier("diagnostics.\(section.id)Footer")
+                    }
+                }
+            }
             Section {
+                Button {
+                    copy(Diagnostics.all(
+                        Diagnostics.sections(model.serverDiagnostics, sharing: model.sharing),
+                        header: "Ferry diagnostics | \(Format.dateTime(Date()))"))
+                } label: {
+                    Label("Copy all counters", systemImage: "doc.on.doc")
+                }
+                .accessibilityHint("Copies every counter row, for a bug report")
+                .accessibilityIdentifier("diagnostics.copyAll")
+                if let copiedAt, Date().timeIntervalSince(copiedAt) < 3 {
+                    Label("Copied", systemImage: "checkmark")
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("diagnostics.copied")
+                }
                 Button {
                     Task { await runProbe() }
                 } label: {
@@ -170,6 +210,7 @@ struct DiagnosticsView: View {
                 Text("The internet check asks Apple's connectivity page (www.apple.com/library/test/success.html). Nothing is sent but the request itself.")
             }
         }
+        }
         .navigationTitle("Diagnostics")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -177,6 +218,46 @@ struct DiagnosticsView: View {
             UIDevice.current.isBatteryMonitoringEnabled = true // the battery row reads a level
         }
         .onDisappear { path.stop() }
+    }
+
+    /// One counter row: a tap copies its value, redacted like Copy all.
+    private func counterRow(_ row: Diagnostics.Row) -> some View {
+        Button { copy(row.value) } label: {
+            if row.wide {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.title)
+                    Text(row.value)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                LabeledContent {
+                    Text(row.value)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .contentTransition(reduceMotion ? .opacity : .numericText())
+                } label: {
+                    Text(row.title)
+                }
+            }
+        }
+        .foregroundStyle(.primary)
+        .contextMenu {
+            Button("Copy", systemImage: "doc.on.doc") { copy(row.value) }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Copies the value")
+        .accessibilityIdentifier("diagnostics.\(row.id)")
+    }
+
+    /// Redacted, on this iPhone only, and gone after `Diagnostics.copyLasts`.
+    private func copy(_ text: String) {
+        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: Diagnostics.forCopy(text)]],
+                                      options: [.localOnly: true,
+                                                .expirationDate: Date().addingTimeInterval(Diagnostics.copyLasts)])
+        copiedAt = Date()
+        // VoiceOver hears the copy the sighted "Copied" line shows.
+        AccessibilityNotification.Announcement("Copied").post()
     }
 
     /// Apple's captive-portal check page answers a page whose body is "Success".

@@ -1,39 +1,28 @@
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-/// The QR code for the next device, always on the main screen. It's the ready device's config: the
-/// first time something connects with it, that device is listed and a new code takes its place.
+/// Add a device, on the main screen. The code itself lives in the sheet: it works only while
+/// Add a device is open and for 10 minutes after, so a photo of an old code can't connect later
+/// (see AddWindow).
 struct AddDeviceSection: View {
     @ObservedObject var model: Model
     let first: Bool
+    @State private var showingAdd = false
 
     var body: some View {
-        if let ready = model.wireGuardReady {
-            let code = ReadyCode.for(ready) { model.wireGuardConfig(for: ready) }
-            Section {
-                if let qr = code.qr {
-                    Image(uiImage: qr)
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: 240)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .accessibilityLabel("QR code for the next device")
-                        .accessibilityIdentifier("add.qr")
-                }
-                if let file = code.file {
-                    ShareLink(item: file) {
-                        Label("Share as a file, for a Mac or a router", systemImage: "square.and.arrow.up")
-                    }
-                    .accessibilityIdentifier("add.share")
-                }
-            } header: {
-                Text(first ? "Add a device" : "Add another device")
-            } footer: {
-                Text("Install WireGuard on it, tap + > Create from QR code and scan this. Then edit the tunnel and turn On-Demand on for this iPhone's hotspot only. A travel router imports the file and turns its VPN on.")
-                    .accessibilityIdentifier("add.steps")
+        Section {
+            Button {
+                showingAdd = true
+            } label: {
+                Label(first ? "Add a device" : "Add another device", systemImage: "plus.circle")
             }
+            .accessibilityIdentifier("add.open")
+        } footer: {
+            Text("Scan a QR code with WireGuard on a phone, open Ferry's page in a computer's browser, or share the file with a router. The code works while Add a device is open and for 10 minutes after.")
+                .accessibilityIdentifier("add.steps")
+        }
+        .sheet(isPresented: $showingAdd) {
+            AddDeviceSheet(model: model)
         }
     }
 }
@@ -107,6 +96,8 @@ struct DeviceView: View {
         case .dailyCap: return "Paused · data cap reached"
         case .monthlyCap: return "Paused · monthly cap reached"
         case .guestAccessEnded: return "Guest access ended"
+        case .keptOutWithoutVPN(let onlyFamily):
+            return VPNText.keptOutDetail(onlyFamily: onlyFamily)
         }
     }
 
@@ -132,6 +123,11 @@ struct DeviceView: View {
                 } else {
                     ConnectedLabel(connected: connected)
                         .accessibilityIdentifier("device.status")
+                }
+                if model.needsNewConfig(current) {
+                    Label("Needs a new config. Its saved config points at an old hotspot address, so it can't connect. Remove this device, then add it again with the QR code.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("device.needsNewConfig")
                 }
                 if current.approval == .pending {
                     HStack(spacing: 12) {
@@ -178,6 +174,34 @@ struct DeviceView: View {
             }
 
             Section {
+                if let link = model.linkQuality(for: current) {
+                    ForEach(link.rows, id: \.id) { row in
+                        LabeledContent(row.label, value: row.value)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("link.\(row.id)")
+                    }
+                } else {
+                    LabeledContent("Ping", value: connected ? "Measuring" : "Not connected")
+                        .accessibilityIdentifier("link.ping")
+                }
+                if connected, model.block(for: current) == nil,
+                   model.linkQuality(for: current)?.measuring != true {
+                    Button(model.linkQuality(for: current)?.at == nil ? "Measure" : "Measure again") {
+                        model.measureLink(for: current)
+                    }
+                    .accessibilityIdentifier("link.measure")
+                }
+            } header: {
+                Text("Link to this iPhone")
+            } footer: {
+                if let footer = model.linkQuality(for: current)?.footer(name: current.name) {
+                    Text(footer).accessibilityIdentifier("link.footer")
+                } else {
+                    Text("Ping, jitter and loss between this device and this iPhone, measured through the tunnel while this screen shows.")
+                }
+            }
+
+            Section {
                 Picker("Data cap for today", selection: capBinding) {
                     ForEach(Self.capOptions, id: \.label) { option in
                         Text(option.label).tag(option.bytes)
@@ -208,14 +232,19 @@ struct DeviceView: View {
                     }
                 }
                 .accessibilityIdentifier("device.kind")
-                Picker("Access", selection: accessBinding) {
-                    Text("Permanent").tag(0)
-                    Text("Guest · 1 hour").tag(1)
-                    Text("Guest · 4 hours").tag(4)
-                    Text("Guest · 24 hours").tag(24)
+                // A guest pass has its own fixed end (shown above): the picker
+                // would call it Permanent and could not extend it, so it isn't
+                // offered for one.
+                if current.guestPass == nil {
+                    Picker("Access", selection: accessBinding) {
+                        Text("Permanent").tag(0)
+                        Text("Guest · 1 hour").tag(1)
+                        Text("Guest · 4 hours").tag(4)
+                        Text("Guest · 24 hours").tag(24)
+                    }
+                    .accessibilityIdentifier("device.access")
                 }
-                .accessibilityIdentifier("device.access")
-                if let expires = current.expiresAt {
+                if current.guestPass == nil, let expires = current.expiresAt {
                     LabeledContent("Guest until", value: Format.dateTime(expires))
                     Text(Format.remaining(until: expires, now: Date()))
                         .font(.subheadline)
@@ -241,7 +270,11 @@ struct DeviceView: View {
             } header: {
                 Text("Access")
             } footer: {
-                Text("A guest is removed for good when its time is up. A paused device keeps its key and settings but can't pass traffic. A timed pause ends on its own; a data-cap pause lifts tomorrow.")
+                if current.guestPass != nil {
+                    Text("This guest pass ends on its own at the time above. A paused device keeps its key and settings but can't pass traffic.")
+                } else {
+                    Text("A guest is removed for good when its time is up. A paused device keeps its key and settings but can't pass traffic. A timed pause ends on its own; a data-cap pause lifts tomorrow.")
+                }
             }
 
             Section {
@@ -269,6 +302,16 @@ struct DeviceView: View {
             } footer: {
                 Text("It can't connect any more. Delete its tunnel in its WireGuard app too.")
             }
+        }
+        .onAppear {
+            if model.wireGuardPeers.contains(where: { $0.id == peer.id }) {
+                model.measureLink(for: current)
+            } else {
+                dismiss()
+            }
+        }
+        .onChange(of: model.wireGuardPeers.map(\.id)) { _, ids in
+            if !ids.contains(peer.id) { dismiss() }
         }
         .navigationTitle(Binding(get: { current.name }, set: { model.renameWireGuardDevice(peer.id, to: $0) }))
         .navigationBarTitleDisplayMode(.inline)
@@ -298,41 +341,43 @@ struct ConnectedLabel: View {
     }
 }
 
-/// The ready device's QR code and file, made once for each ready device. The main screen redraws
+/// The ready device's QR code and file, made once for each ready device at each hotspot address
+/// (the IPv6 one changes). The main screen redraws
 /// every second with the speeds, and making them on each redraw cost a CIContext and a file write
 /// every second.
 @MainActor
 enum ReadyCode {
-    private static var made: (id: WireGuardSetup.Peer.ID, qr: UIImage?, file: URL?)?
+    private static var made: (id: WireGuardSetup.Peer.ID, host: String, qr: UIImage?, file: URL?)?
 
-    static func `for`(_ peer: WireGuardSetup.Peer, config: () -> String) -> (qr: UIImage?, file: URL?) {
+    static func `for`(_ peer: WireGuardSetup.Peer, host: String, config: () -> String) -> (qr: UIImage?, file: URL?) {
         // The system may clear the temporary directory, so a missing file is written again.
-        if let made, made.id == peer.id, made.file.map({ FileManager.default.fileExists(atPath: $0.path) }) ?? false {
+        if let made, made.id == peer.id, made.host == host, made.file.map({ FileManager.default.fileExists(atPath: $0.path) }) ?? false {
             return (made.qr, made.file)
         }
         let text = config()
-        let code = (id: peer.id, qr: QRCode.image(text), file: ConfigFile.write(text, named: "Ferry"))
+        let code = (id: peer.id, host: host, qr: QRCode.image(text), file: ConfigFile.write(text, named: ""))
         made = code
         return (code.qr, code.file)
     }
-}
 
-/// The config as a .conf file to share. WireGuard names the tunnel after the file. It holds a
-/// private key, so it lives in the temporary directory.
-enum ConfigFile {
-    static func write(_ config: String, named name: String) -> URL? {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(WireGuardSetup.fileName(for: name))
-        return (try? config.write(to: url, atomically: true, encoding: .utf8)) == nil ? nil : url
+    /// Add a device is done with the code: the shared file, which holds a private key, goes,
+    /// and the next open makes a fresh code and file.
+    static func forget() {
+        made = nil
+        ConfigFile.removeAll()
     }
 }
 
 enum QRCode {
+    /// One context for every code: making a CIContext is the expensive part.
+    private static let context = CIContext()
+
     static func image(_ text: String) -> UIImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
         filter.correctionLevel = "M"
         guard let output = filter.outputImage,
-              let cg = CIContext().createCGImage(output, from: output.extent) else { return nil }
+              let cg = context.createCGImage(output, from: output.extent) else { return nil }
         return UIImage(cgImage: cg)
     }
 }

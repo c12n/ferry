@@ -49,7 +49,7 @@ final class WireGuardSetupTests: XCTestCase {
             [Interface]
             PrivateKey = \(peer.privateKey.base64EncodedString())
             Address = 10.7.0.2/32
-            DNS = 1.1.1.1
+            DNS = 10.7.0.1
             MTU = 1420
 
             [Peer]

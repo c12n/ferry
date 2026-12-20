@@ -7,8 +7,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/time/rate"
-	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -23,24 +21,44 @@ import (
 // Packets from devices arrive through handleUDP, outside gVisor's UDP endpoints. Replies don't go
 // through gVisor at all: replyPackets builds the IPv4 packet and it goes straight to wireguard-go.
 // IPv4 only: a device's tunnel address, from WireGuardSetup.swift, is IPv4, so it never sends
-// IPv6. The client config still routes ::/0 into the tunnel, so nothing IPv6 leaks around it.
+// IPv6. The client config still routes ::/0 into the tunnel, so nothing IPv6 leaks around it. The
+// iPhone's side can be IPv6 all the same, when it reaches an IPv4 address through NAT64.
 
 // cone is one device port's iPhone socket.
 type cone struct {
 	device netip.AddrPort // where the packets come from: a device's tunnel address, or a client behind a router
 	owner  netip.Addr     // whose traffic it is, see Server.owner
-	conn   *net.UDPConn
+	// lim is the owner's speed limiters, consulted per packet so a change reaches a live
+	// cone at once. Over the limit a packet is dropped, never queued: UDP has no flow
+	// control to slow down with. counts is the owner's counter, held likewise, so a late
+	// packet can't be charged to a device given the address since.
+	lim    *peerLimiters
+	counts *peerCounter
+	// conn is IPv4 only. A socket for IPv4 and IPv6 gets its port from the free IPv6 ports alone,
+	// and on macOS and iOS that port can be another app's IPv4 one, which then gets every reply.
+	conn *net.UDPConn
+	// conn64 reaches IPv4 hosts through the carrier's NAT64 when there's no IPv4 route. Opened by
+	// the first packet that needs it, under lock, and nil until then.
+	conn64 *net.UDPConn
 	// out is never closed, so a late packet from handleUDP can't panic. done ends send instead.
 	out  chan outgoing
 	done chan struct{}
-	last atomic.Int64 // when a packet last went either way, in UnixNano
-	// upLim and downLim are the owner's speed limiters, set at creation and replaced by
-	// SetPolicies when they change. Over the limit a packet is dropped, never queued: UDP
-	// has no flow control to slow down with.
-	upLim, downLim atomic.Pointer[rate.Limiter]
+	// last is when the device last sent through the cone, in UnixNano. Replies don't move it. RFC
+	// 4787 (REQ-6) has a NAT refresh a mapping on outbound packets and leaves inbound ones up to
+	// it, and with a full cone anyone may send to the port, so a host that kept sending could hold
+	// one of the device's cones forever. A call or a game sends both ways, so it stays open.
+	last atomic.Int64
 	// dnsOnly holds while every packet has gone to port 53. Such a cone idles out after dnsIdle.
 	dnsOnly atomic.Bool
-	once    sync.Once
+	// deliver and proxySess are a SOCKS UDP association's cone (see socks.go): replies
+	// go to deliver instead of into the tunnel, and the device is the bound proxy
+	// session, checked per packet like a tunnel owner's policy. queued and maxQueued
+	// bound the bytes waiting in out for such a cone; tunnel cones queue by packet.
+	deliver   func(netip.AddrPort, []byte) bool
+	proxySess *proxySession
+	queued    atomic.Int64
+	maxQueued int64
+	once      sync.Once
 	// lock is the server's s.mu. Close takes it, and so does handing a reply to the device, so
 	// once Close returns no reply of this cone's can reach a device that gets its address later.
 	lock *sync.Mutex
@@ -68,8 +86,21 @@ func (c *cone) idle() time.Duration {
 func (c *cone) Close() error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	c.once.Do(func() { c.conn.Close(); close(c.done) })
+	c.once.Do(func() {
+		c.conn.Close()
+		if c.conn64 != nil {
+			c.conn64.Close()
+		}
+		close(c.done)
+	})
 	return nil
+}
+
+// nat64Conn is the cone's NAT64 socket, nil until a packet needed it.
+func (c *cone) nat64Conn() *net.UDPConn {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return c.conn64
 }
 
 // handleUDP runs on wireguard-go's receive goroutine, since gVisor calls protocol handlers inline.
@@ -77,10 +108,20 @@ func (c *cone) Close() error {
 func (s *Server) handleUDP(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 	device := addrPort(id.RemoteAddress, id.RemotePort)
 	dst := addrPort(id.LocalAddress, id.LocalPort)
-	if !device.Addr().Is4() || !forwardable(dst.Addr()) {
+	if !device.Addr().Is4() {
 		return true // handled: dropped
 	}
+	if dst == dnsAddr && s.upstream.Load().set() {
+		s.lookup(device, pkt.Data().AsRange().ToSlice()) // Ferry answers it, see dns.go
+		return true
+	}
+	if !s.leaves(dst.Addr()) {
+		return true
+	}
 	c := s.cone(device)
+	if c != nil && c.closed() {
+		c = s.cone(device) // it closed as this packet came: a fresh cone, not a dead one
+	}
 	if c == nil {
 		return true
 	}
@@ -94,17 +135,17 @@ func (s *Server) handleUDP(id stack.TransportEndpointID, pkt *stack.PacketBuffer
 }
 
 // cone returns the device port's cone, making one when sharing is on. Nil when it can't.
+// maxConesTotal caps every device's cones together, like maxInFlight for TCP, so many
+// devices at their own caps can't grow the app past its memory either.
+const maxConesTotal = 1024
+
 func (s *Server) cone(device netip.AddrPort) *cone {
 	s.mu.Lock()
 	c := s.cones[device]
 	owner := s.ownerLocked(device.Addr())
-	pol := s.policies[owner]
-	full := len(s.cones) >= s.maxCones
+	full := s.conesOf[owner] >= s.maxCones || len(s.cones) >= maxConesTotal || s.closed
 	s.mu.Unlock()
-	if pol.stopsTraffic(s.now()) {
-		return nil // paused, capped or waiting for approval: no new flows. SetPolicies closed the old ones.
-	}
-	if c != nil {
+	if c != nil && !c.closed() {
 		if c.owner != owner {
 			return nil // SetPeers is closing it: the address belongs to someone else now
 		}
@@ -117,29 +158,36 @@ func (s *Server) cone(device netip.AddrPort) *cone {
 	if err != nil {
 		return nil
 	}
-	c = &cone{device: device, owner: owner, conn: conn, out: make(chan outgoing, 256), done: make(chan struct{}), lock: &s.mu}
-	if pol != nil {
-		c.upLim.Store(pol.up)
-		c.downLim.Store(pol.down)
-	}
-	c.last.Store(time.Now().UnixNano())
+	// 64 queued packets is a burst a call or game never makes, and bounds what a device
+	// sending faster than the cone can pass on can hold in memory.
+	c = &cone{device: device, owner: owner, conn: conn, out: make(chan outgoing, 64), done: make(chan struct{}), lock: &s.mu}
+	c.last.Store(s.now().UnixNano())
 	c.dnsOnly.Store(true) // until handleUDP's sentTo sees a packet to another port, the first one included
 	s.mu.Lock()
-	if other := s.cones[device]; other != nil || s.ownerLocked(device.Addr()) != owner || len(s.cones) >= s.maxCones {
+	// The limiters and counter are taken under this lock, with the owner rechecked, so a
+	// policy that changed while the socket was being made is the one the cone starts with.
+	c.lim = s.limitersOfLocked(owner)
+	c.counts = s.trafficOfLocked(owner)
+	if other := s.cones[device]; other != nil && !other.closed() || s.ownerLocked(device.Addr()) != owner || s.conesOf[owner] >= s.maxCones || len(s.cones) >= maxConesTotal || s.closed {
 		// Another packet from the same port made one first, SetPeers changed the devices since
-		// the owner was read, or other ports reached the cap meanwhile. Only handleUDP makes cones, on one goroutine per device, so this is a
-		// guard, not a path.
+		// the owner was read, the owner's other ports reached the cap meanwhile, or Close
+		// began, which closes only the cones it can see. Only
+		// handleUDP makes cones, on one goroutine per device, so this is a guard, not a path.
 		s.mu.Unlock()
 		conn.Close()
 		if other != nil && other.owner == owner {
 			return other
 		}
-		return nil // the packet belonged to an owner that's gone, so it goes too
+		return nil // the packet belonged to an owner that's gone, or came too late, so it goes too
 	}
 	s.cones[device] = c
-	untrack := s.trackLocked(owner, c)
+	s.conesOf[owner]++
+	if device.Addr() != owner {
+		s.routed = true // a client's flow through the router
+	}
+	untrack := s.trackLocked(owner, netip.Addr{}, c)
+	s.conesRunning.Add(2) // under s.mu, so it comes before Close's Wait or not at all
 	s.mu.Unlock()
-	s.conesRunning.Add(2)
 	go func() { defer s.conesRunning.Done(); s.send(c) }()
 	go func() {
 		defer s.conesRunning.Done()
@@ -150,9 +198,22 @@ func (s *Server) cone(device netip.AddrPort) *cone {
 		if s.cones[device] == c {
 			delete(s.cones, device)
 		}
+		release(s.conesOf, owner)
 		s.mu.Unlock()
 	}()
 	return c
+}
+
+// coneOwnerValid says whether the cone's device may still send: a SOCKS
+// association's bound session, or a tunnel owner whose policy hasn't stopped
+// it and who still holds the address the cone was made for.
+func (s *Server) coneOwnerValid(c *cone) bool {
+	if c.proxySess != nil {
+		return s.proxySessionValid(c.proxySess)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ownerLocked(c.device.Addr()) == c.owner
 }
 
 // send passes a device's packets on and counts them.
@@ -164,57 +225,148 @@ func (s *Server) send(c *cone) {
 		case <-c.done:
 			return
 		}
-		if lim := c.upLim.Load(); lim != nil && !lim.AllowN(time.Now(), len(o.payload)) {
+		if c.maxQueued > 0 {
+			c.queued.Add(-int64(len(o.payload)))
+		}
+		if !s.leaves(o.dst.Addr()) || !s.coneOwnerValid(c) {
+			continue // queued before the destination became the iPhone's own, or the device stopped
+		}
+		if lim := c.lim.limiter(true); lim != nil && !lim.AllowN(s.now(), len(o.payload)) {
 			continue // over the device's limit: dropped, like a slow link drops UDP
 		}
-		s.countPeer(c.owner, true, len(o.payload))
-		if _, err := c.conn.WriteToUDPAddrPort(o.payload, s.toNet(o.dst)); err == nil {
-			c.last.Store(time.Now().UnixNano())
+		err := s.sendTo(c.conn, o.payload, s.toNet(o.dst))
+		if noRoute(err) {
+			if via, ok := s.viaNAT64(s.ctx, o.dst); ok {
+				if conn64 := s.openNAT64(c); conn64 != nil {
+					err = s.sendTo(conn64, o.payload, s.toNet(via))
+				}
+			}
+		}
+		if err == nil {
+			s.countOn(c.counts, true, len(o.payload)) // counted as sent, not as tried
+		}
+		s.diag.sent(o.dst, err)
+		if err == nil {
+			c.last.Store(s.now().UnixNano())
 		}
 	}
 }
 
-// receive hands replies from anyone to the device, until the cone's idle time passes with nothing
-// either way.
+// openNAT64 is the cone's NAT64 socket, opened the first time, with a goroutine that hands its
+// replies to the device until the cone closes. Both IPv4 and IPv6: the NAT64's addresses are IPv6,
+// and tests reach theirs on loopback IPv4. Nil when it can't open, or the cone or server closed.
+func (s *Server) openNAT64(c *cone) *net.UDPConn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c.conn64 != nil {
+		return c.conn64
+	}
+	select {
+	case <-c.done:
+		return nil
+	default:
+	}
+	if s.closed {
+		return nil
+	}
+	conn, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		return nil
+	}
+	c.conn64 = conn
+	s.conesRunning.Add(1) // under s.mu, so it comes before Close's Wait or not at all
+	go func() {
+		defer s.conesRunning.Done()
+		buf := make([]byte, 65535)
+		for s.reply(c, conn, buf) == nil {
+		}
+		// A NAT64 socket nobody reads must not stay in use, so the cone goes, as with its own socket.
+		c.Close()
+	}()
+	return conn
+}
+
+// receive hands replies from anyone to the device, until the cone's idle time passes without the
+// device sending. The cone's NAT64 socket has a loop of its own, which ends when the cone closes.
+// The idle time goes by the server's clock: s.after wakes the read when it's up, and the read
+// looks again, since the device may have sent meanwhile. One timer per wait, not per packet.
 func (s *Server) receive(c *cone) {
 	buf := make([]byte, 65535)
 	for {
-		c.conn.SetReadDeadline(time.Unix(0, c.last.Load()).Add(c.idle()))
-		n, from, err := c.conn.ReadFromUDPAddrPort(buf)
-		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() && time.Since(time.Unix(0, c.last.Load())) < c.idle() {
-				continue // quiet this way, but the device is still sending
-			}
+		left := time.Unix(0, c.last.Load()).Add(c.idle()).Sub(s.now())
+		if left <= 0 {
 			return
 		}
-		c.last.Store(time.Now().UnixNano())
-		src := s.fromNet(netip.AddrPortFrom(from.Addr().Unmap(), from.Port()))
-		if !src.Addr().Is4() {
-			continue
+		c.conn.SetReadDeadline(time.Time{})
+		stop := s.after(left, func() { c.conn.SetReadDeadline(time.Now()) })
+		var err error
+		for err == nil {
+			err = s.reply(c, c.conn, buf)
 		}
-		if lim := c.downLim.Load(); lim != nil && !lim.AllowN(time.Now(), n) {
-			continue // over the device's limit: dropped before it is counted or delivered
+		stop()
+		if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+			return
 		}
-		s.countPeer(c.owner, false, n)
-		packets := replyPackets(src, c.device, buf[:n], s.nextID())
+		// A timeout is the wait ending, or a test waking the read: quiet this way, so look again.
+	}
+}
+
+// reply reads one packet from conn and hands it to the cone's device. The read's error, a timeout
+// included, or net.ErrClosed once the cone closed.
+func (s *Server) reply(c *cone, conn *net.UDPConn, buf []byte) error {
+	n, from, err := conn.ReadFromUDPAddrPort(buf)
+	if err != nil {
+		return err
+	}
+	src := s.fromNAT64(s.fromNet(netip.AddrPortFrom(from.Addr().Unmap(), from.Port())))
+	if !src.Addr().Is4() || !s.leaves(src.Addr()) { // the cone takes replies from anyone else
+		return nil
+	}
+	if lim := c.lim.limiter(false); lim != nil && !lim.AllowN(s.now(), n) {
+		return nil // over the device's limit: dropped before it is counted or delivered
+	}
+	if c.deliver != nil {
+		// A SOCKS association's reply: checked against the bound session, then
+		// handed to the device on the hotspot. Counted only as sent.
 		s.mu.Lock()
-		select {
-		case <-c.done:
-			s.mu.Unlock()
-			return
-		default:
-		}
-		for _, p := range packets {
-			s.tun.inject(p)
-		}
+		valid := !c.closed() && s.proxySessionLocked(c.proxySess)
 		s.mu.Unlock()
+		if !valid {
+			return net.ErrClosed
+		}
+		if c.deliver(src, buf[:n]) {
+			s.countOn(c.counts, false, n)
+		}
+		return nil
+	}
+	packets := replyPackets(src, c.device, buf[:n], s.nextID())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c.closed() || s.ownerLocked(c.device.Addr()) != c.owner {
+		return net.ErrClosed // paused, capped, removed, or the router role moved since
+	}
+	queued := len(packets) > 0
+	for _, p := range packets {
+		queued = s.tun.inject(p) && queued
+	}
+	if queued {
+		s.countOn(c.counts, false, n) // counted as handed to the device, not as dropped
+	}
+	return nil
+}
+
+func (c *cone) closed() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
 	}
 }
 
 func (s *Server) nextID() uint16 { return uint16(s.ipID.Add(1)) }
 
-// replyPackets builds the IPv4 packet for a UDP reply, as fragments when it doesn't fit the
-// tunnel's MTU. The device's own stack puts the fragments back together.
+// replyPackets builds the IPv4 packets for a UDP reply.
 func replyPackets(src, dst netip.AddrPort, payload []byte, id uint16) [][]byte {
 	udpLen := header.UDPMinimumSize + len(payload)
 	if udpLen > 0xffff-header.IPv4MinimumSize {
@@ -227,15 +379,27 @@ func replyPackets(src, dst netip.AddrPort, payload []byte, id uint16) [][]byte {
 	copy(datagram[header.UDPMinimumSize:], payload)
 	xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, srcAddr, dstAddr, uint16(udpLen))
 	xsum = checksum.Checksum(payload, xsum)
-	u.SetChecksum(^u.CalculateChecksum(xsum))
+	sum := ^u.CalculateChecksum(xsum)
+	if sum == 0 {
+		sum = 0xffff // a computed zero goes out as all ones: zero itself means no checksum
+	}
+	u.SetChecksum(sum)
+	return ipv4Packets(header.UDPProtocolNumber, src.Addr(), dst.Addr(), datagram, id)
+}
 
+// ipv4Packets wraps a datagram from src to the device at dst in IPv4, as fragments when it
+// doesn't fit the tunnel's MTU. The device's own stack puts the fragments back together.
+func ipv4Packets(proto tcpip.TransportProtocolNumber, src, dst netip.Addr, datagram []byte, id uint16) [][]byte {
+	if len(datagram) > 0xffff-header.IPv4MinimumSize {
+		return nil
+	}
 	// Each fragment but the last carries a multiple of 8 bytes.
 	most := (MTU - header.IPv4MinimumSize) &^ 7
 	var packets [][]byte
-	for off := 0; off < udpLen; off += most {
-		end := min(off+most, udpLen)
+	for off := 0; off < len(datagram); off += most {
+		end := min(off+most, len(datagram))
 		flags := uint8(0)
-		if end < udpLen {
+		if end < len(datagram) {
 			flags = header.IPv4FlagMoreFragments
 		}
 		p := make([]byte, header.IPv4MinimumSize+end-off)
@@ -246,25 +410,13 @@ func replyPackets(src, dst netip.AddrPort, payload []byte, id uint16) [][]byte {
 			Flags:          flags,
 			FragmentOffset: uint16(off),
 			TTL:            64,
-			Protocol:       uint8(header.UDPProtocolNumber),
-			SrcAddr:        srcAddr,
-			DstAddr:        dstAddr,
+			Protocol:       uint8(proto),
+			SrcAddr:        tcpip.AddrFrom4(src.As4()),
+			DstAddr:        tcpip.AddrFrom4(dst.As4()),
 		})
 		ip.SetChecksum(^ip.CalculateChecksum())
 		copy(p[header.IPv4MinimumSize:], datagram[off:end])
 		packets = append(packets, p)
 	}
 	return packets
-}
-
-// inject sends a ready packet to its device, dropped when wireguard-go is behind, like WriteNotify.
-func (t *stackTun) inject(p []byte) {
-	v := buffer.NewViewWithData(p)
-	select {
-	case t.incoming <- v:
-	case <-t.done:
-		v.Release()
-	default:
-		v.Release()
-	}
 }

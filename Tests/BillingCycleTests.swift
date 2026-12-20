@@ -116,6 +116,19 @@ final class BillingCycleTests: XCTestCase {
         XCTAssertEqual(BillingCycle.crossedThreshold(used: 8_000_000_000, cap: 10_000_000_000, alreadySent: []), 80)
     }
 
+    func testTheInclusiveEndIsTheLastDayCounted() {
+        // Billing day 15: the half-open range ends Dec 15, the label ends Dec 14.
+        let range = BillingCycle.range(billingDay: 15, containing: date(utc, 2026, 11, 20), calendar: utc)
+        XCTAssertEqual(ymd(utc, range.start), [2026, 11, 15, 0])
+        XCTAssertEqual(ymd(utc, range.end), [2026, 12, 15, 0])
+        XCTAssertEqual(ymd(utc, BillingCycle.inclusiveEnd(of: range, calendar: utc)), [2026, 12, 14, 0])
+        // Across a short month and a year boundary.
+        let february = BillingCycle.range(billingDay: 1, containing: date(utc, 2026, 2, 10), calendar: utc)
+        XCTAssertEqual(ymd(utc, BillingCycle.inclusiveEnd(of: february, calendar: utc)), [2026, 2, 28, 0])
+        let december = BillingCycle.range(billingDay: 15, containing: date(utc, 2026, 12, 20), calendar: utc)
+        XCTAssertEqual(ymd(utc, BillingCycle.inclusiveEnd(of: december, calendar: utc)), [2027, 1, 14, 0])
+    }
+
     func testTheCycleKeyIsTheStartDay() {
         XCTAssertEqual(BillingCycle.key(forCycleStart: date(utc, 2026, 6, 15, hour: 0), calendar: utc), "2026-06-15")
     }

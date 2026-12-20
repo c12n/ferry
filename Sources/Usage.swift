@@ -5,7 +5,10 @@ import Foundation
 struct DeviceUsage: Codable, Equatable {
     var up: UInt64 = 0
     var down: UInt64 = 0
-    var total: UInt64 { up + down }
+    /// Saturating: a damaged record can hold values whose sum doesn't fit, and
+    /// reading it must not trap (the audit's overflow findings). Real usage is
+    /// nowhere near the limit; saturating only ever shows on corrupt data.
+    var total: UInt64 { up &+ down < up ? .max : up + down }
 }
 
 /// Per-device data usage: this sharing session, today, and all time, fed from the server's
@@ -33,8 +36,39 @@ struct UsageTracker: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey { case session, today, allTime, dayStamp }
 
-    init(now: Date = Date(), calendar: Calendar = .current) {
+    init(now: Date = Date(), calendar: Calendar = UsageTracker.calendar) {
         dayStamp = Self.stamp(for: now, calendar: calendar)
+    }
+
+    /// The calendar day keys and billing math are kept in: Gregorian, in the
+    /// person's time zone. Never `Calendar.current`: a phone set to the Buddhist
+    /// or another calendar would stamp days with its year (2569), and switching
+    /// back made every recent row look centuries old to the pruning, which then
+    /// folded the detail away for good. The zone still follows the person, so a
+    /// day is their local day; only the calendar system is fixed.
+    static var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        calendar.locale = Locale(identifier: "en_US_POSIX")
+        return calendar
+    }
+
+    /// Whether a stored day key is a real `yyyy-MM-dd` Gregorian date. Keys from
+    /// another calendar system (a Buddhist year, say) fail the year range, so
+    /// they are never compared against, pruned by, or summed into a cycle.
+    static func isDayKey(_ key: String) -> Bool {
+        let parts = key.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+              let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]),
+              (2020...2100).contains(year), (1...12).contains(month), (1...31).contains(day)
+        else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        guard let date = calendar.date(from: DateComponents(year: year, month: month, day: day)) else {
+            return false
+        }
+        let back = calendar.dateComponents([.year, .month, .day], from: date)
+        return back.year == year && back.month == month && back.day == day
     }
 
     static func stamp(for date: Date, calendar: Calendar) -> String {
@@ -65,7 +99,7 @@ struct UsageTracker: Codable, Equatable {
     /// new day started with this reading (today's totals were reset) — Model uses it to
     /// lift cap pauses, which are per-day.
     @discardableResult
-    mutating func record(_ readings: [String: DeviceUsage], now: Date = Date(), calendar: Calendar = .current) -> Bool {
+    mutating func record(_ readings: [String: DeviceUsage], now: Date = Date(), calendar: Calendar = UsageTracker.calendar) -> Bool {
         var rolledOver = false
         let stamp = Self.stamp(for: now, calendar: calendar)
         if stamp != dayStamp {
@@ -87,6 +121,33 @@ struct UsageTracker: Codable, Equatable {
             allTime[key, default: DeviceUsage()] += moved
         }
         return rolledOver
+    }
+
+    /// Adds one already-worked-out delta, filed under `day` (a day key, see
+    /// `stamp`). Model computes each delta once from the server counters and
+    /// feeds the same number here and to the per-day history, so the two records
+    /// can't disagree. A delta for a day after `dayStamp` rolls today over; one
+    /// for an earlier day (the part of a sample before midnight, a date revisited
+    /// travelling west) counts towards the session and all time, and Model
+    /// reseeds today from the history bucket for the revisited date.
+    mutating func addDelta(_ delta: DeviceUsage, for key: String, day: String) {
+        guard delta.total > 0 else { return }
+        if day > dayStamp {
+            dayStamp = day
+            today = [:]
+        }
+        session[key, default: DeviceUsage()] += delta
+        if day == dayStamp { today[key, default: DeviceUsage()] += delta }
+        allTime[key, default: DeviceUsage()] += delta
+    }
+
+    /// Today as the history bucket for `day` has it: the tracker is reseeded
+    /// whenever the local date changes in either direction, so revisiting a date
+    /// (flying west across midnight) doesn't hand back a fresh daily allowance
+    /// on a date already at its cap.
+    mutating func setToday(_ totals: [String: DeviceUsage], day: String) {
+        dayStamp = day
+        today = totals
     }
 
     func sessionUsage(for key: String) -> DeviceUsage { session[key] ?? DeviceUsage() }
@@ -113,8 +174,10 @@ struct UsageTracker: Codable, Equatable {
 }
 
 extension DeviceUsage {
+    /// Saturating, like `total`: sums of decoded records must never trap.
     static func + (a: DeviceUsage, b: DeviceUsage) -> DeviceUsage {
-        DeviceUsage(up: a.up + b.up, down: a.down + b.down)
+        DeviceUsage(up: a.up &+ b.up < a.up ? .max : a.up + b.up,
+                    down: a.down &+ b.down < a.down ? .max : a.down + b.down)
     }
 
     static func += (a: inout DeviceUsage, b: DeviceUsage) {
@@ -127,13 +190,40 @@ extension DeviceUsage {
 /// change saves again, and usage is a record, not the thing itself.
 enum UsageStore {
     private static let key = "tether.usage.v1"
+    /// Where an undecodable record is kept before anything overwrites it.
+    private static let corruptKey = "tether.usage.v1.corrupt"
+
+    /// What a load found. Missing and unreadable used to look the same (a fresh
+    /// tracker), so a launch before the first unlock, or a damaged record, was
+    /// overwritten by the next save as if nothing had ever been recorded.
+    enum Load {
+        case missing
+        case loaded(UsageTracker)
+        /// Something is saved but can't be read now. It is kept aside under
+        /// `corruptKey` the first time, and the caller must not treat the empty
+        /// tracker as the record (above all, not migrate from it).
+        case unreadable
+    }
+
+    static func loadResult(from defaults: UserDefaults = .standard,
+                           protectedDataAvailable: Bool = true) -> Load {
+        guard let data = defaults.data(forKey: key) else {
+            // Before the first unlock the defaults can read as empty while the
+            // record is really there: that is unreadable, not missing.
+            return protectedDataAvailable ? .missing : .unreadable
+        }
+        guard let saved = try? JSONDecoder().decode(UsageTracker.self, from: data) else {
+            if defaults.data(forKey: corruptKey) == nil {
+                defaults.set(data, forKey: corruptKey)
+            }
+            return .unreadable
+        }
+        return .loaded(saved)
+    }
 
     static func load(from defaults: UserDefaults = .standard) -> UsageTracker {
-        guard let data = defaults.data(forKey: key),
-              let saved = try? JSONDecoder().decode(UsageTracker.self, from: data) else {
-            return UsageTracker()
-        }
-        return saved
+        if case .loaded(let tracker) = loadResult(from: defaults) { return tracker }
+        return UsageTracker()
     }
 
     static func save(_ tracker: UsageTracker, to defaults: UserDefaults = .standard) {

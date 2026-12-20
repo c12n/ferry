@@ -9,11 +9,13 @@ import Foundation
 /// running. All of this is pure calendar arithmetic, table-tested in `swift test`:
 /// the billing day is clamped for short months (31 means April 30, and February 28
 /// or 29), and days are added with the calendar, never as 86,400 seconds, so
-/// daylight-saving days come out right.
+/// daylight-saving days come out right. The calendar is the pinned Gregorian
+/// one (see UsageTracker.calendar): a phone set to another calendar system
+/// must not move the cycle or its day keys.
 enum BillingCycle {
     /// The day of the month a cycle may start on in the given month: the billing day
     /// itself, or the month's last day when the month is shorter.
-    static func clampedDay(_ billingDay: Int, year: Int, month: Int, calendar: Calendar = .current) -> Int {
+    static func clampedDay(_ billingDay: Int, year: Int, month: Int, calendar: Calendar = UsageTracker.calendar) -> Int {
         let day = max(1, min(billingDay, 31))
         guard let first = calendar.date(from: DateComponents(year: year, month: month, day: 1)),
               let days = calendar.range(of: .day, in: .month, for: first) else { return day }
@@ -22,7 +24,7 @@ enum BillingCycle {
 
     /// The start of the cycle containing `date`: this month's clamped billing day,
     /// or last month's when that day is still ahead.
-    static func start(billingDay: Int, containing date: Date, calendar: Calendar = .current) -> Date {
+    static func start(billingDay: Int, containing date: Date, calendar: Calendar = UsageTracker.calendar) -> Date {
         let dayStart = calendar.startOfDay(for: date)
         let parts = calendar.dateComponents([.year, .month], from: dayStart)
         guard let year = parts.year, let month = parts.month else { return dayStart }
@@ -42,7 +44,7 @@ enum BillingCycle {
     /// The start of the cycle after the one beginning at `cycleStart`. The billing
     /// day is clamped afresh in the new month: a cycle that started on April 30
     /// (billing day 31) is followed by one starting May 31, not May 30.
-    static func nextStart(billingDay: Int, after start: Date, calendar: Calendar = .current) -> Date {
+    static func nextStart(billingDay: Int, after start: Date, calendar: Calendar = UsageTracker.calendar) -> Date {
         let parts = calendar.dateComponents([.year, .month], from: start)
         guard let year = parts.year, let month = parts.month,
               let first = calendar.date(from: DateComponents(year: year, month: month, day: 1)),
@@ -53,7 +55,7 @@ enum BillingCycle {
     }
 
     /// The current cycle as a half-open range of dates.
-    static func range(billingDay: Int, containing date: Date, calendar: Calendar = .current) -> (start: Date, end: Date) {
+    static func range(billingDay: Int, containing date: Date, calendar: Calendar = UsageTracker.calendar) -> (start: Date, end: Date) {
         let cycleStartDate = start(billingDay: billingDay, containing: date, calendar: calendar)
         return (cycleStartDate, nextStart(billingDay: billingDay, after: cycleStartDate, calendar: calendar))
     }
@@ -63,8 +65,14 @@ enum BillingCycle {
         return calendar.date(from: DateComponents(year: year, month: month, day: day)) ?? Date(timeIntervalSince1970: 0)
     }
 
+    /// The last day inside a half-open cycle range, for labels: a cycle from
+    /// Nov 15 to Dec 15 is labelled "Nov 15 to Dec 14", the days it counts.
+    static func inclusiveEnd(of range: (start: Date, end: Date), calendar: Calendar = UsageTracker.calendar) -> Date {
+        calendar.date(byAdding: .day, value: -1, to: range.end) ?? range.end
+    }
+
     /// A cycle's identity, for remembering which alerts were already sent for it.
-    static func key(forCycleStart start: Date, calendar: Calendar = .current) -> String {
+    static func key(forCycleStart start: Date, calendar: Calendar = UsageTracker.calendar) -> String {
         UsageTracker.stamp(for: start, calendar: calendar)
     }
 
@@ -80,5 +88,18 @@ enum BillingCycle {
         return thresholds.filter { percent in
             !alreadySent.contains(percent) && usedDouble >= capDouble * Double(percent) / 100
         }.max()
+    }
+}
+
+extension BillingCycle {
+    /// The cycle as an inclusive range for display: the half-open end is the
+    /// next cycle's first day, so showing it as the last day promised one day
+    /// too many. Screens show `start` to `lastDay`; sums keep the half-open
+    /// range. (For the screens to adopt; see the audit handoff.)
+    static func displayRange(billingDay: Int, containing date: Date,
+                             calendar: Calendar = UsageTracker.calendar) -> (start: Date, lastDay: Date) {
+        let range = range(billingDay: billingDay, containing: date, calendar: calendar)
+        let last = calendar.date(byAdding: .day, value: -1, to: range.end) ?? range.start
+        return (range.start, last)
     }
 }

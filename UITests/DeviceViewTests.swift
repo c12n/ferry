@@ -95,7 +95,8 @@ final class DeviceViewTests: TetherUITestCase {
         reveal(element("wireguard.reset")).tap()
         waitUntilGone(element("wireguard.problem"))
         XCTAssertFalse(element("wireguard.reset").exists)
-        XCTAssertTrue(reveal(element("add.qr")).exists)
-        XCTAssertTrue(app.staticTexts["ADD A DEVICE"].exists, "no device yet after starting over")
+        let open = reveal(element("add.open"))
+        XCTAssertTrue(open.exists)
+        XCTAssertTrue(open.label.contains("Add a device"), "no device yet after starting over")
     }
 }

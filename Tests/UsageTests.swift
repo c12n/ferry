@@ -110,6 +110,32 @@ final class WidgetSnapshotTests: XCTestCase {
         WidgetSnapshotStore.save(snapshot, to: defaults)
         XCTAssertEqual(WidgetSnapshotStore.load(from: defaults), snapshot)
     }
+
+    func testSharingIsOnlyFreshOnAFreshHeartbeat() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func snapshot(heartbeat: Date) -> WidgetSnapshot {
+            WidgetSnapshot(isSharing: true, connectedDevices: 2, downSpeed: 10, upSpeed: 5,
+                           usageToday: 42, updatedAt: heartbeat, heartbeatAt: heartbeat, waitingCount: 1)
+        }
+        XCTAssertTrue(snapshot(heartbeat: now).isSharingFresh(now: now))
+        XCTAssertTrue(snapshot(heartbeat: now.addingTimeInterval(-44)).isSharingFresh(now: now),
+                      "the background cadence plus its tolerance stays fresh")
+        XCTAssertFalse(snapshot(heartbeat: now.addingTimeInterval(-45)).isSharingFresh(now: now))
+        XCTAssertFalse(snapshot(heartbeat: now.addingTimeInterval(60)).isSharingFresh(now: now),
+                       "a heartbeat from the future is not fresh")
+        let stale = snapshot(heartbeat: now.addingTimeInterval(-3600)).staleAdjusted(now: now)
+        XCTAssertFalse(stale.isSharing)
+        XCTAssertEqual(stale.connectedDevices, 0)
+        XCTAssertEqual(stale.downSpeed, 0)
+        XCTAssertEqual(stale.waitingCount, 0)
+        XCTAssertEqual(stale.usageToday, 42, "the day's total is not a live claim")
+    }
+
+    func testTheAppGroupDefaultsToFerrysGroup() {
+        // The test bundle has no FerryAppGroup key, like a bundle built before
+        // the key existed: the group is Ferry's own, group.<bundle ID>.
+        XCTAssertEqual(WidgetSnapshotStore.appGroup, "group.com.c12n.tether")
+    }
 }
 
 final class BatteryGuardTests: XCTestCase {
@@ -146,5 +172,52 @@ final class BatteryGuardTests: XCTestCase {
         XCTAssertFalse(BatteryGuard.recovered(level: 0.34, isCharging: false, thresholdPercent: 30))
         XCTAssertTrue(BatteryGuard.recovered(level: 0.36, isCharging: false, thresholdPercent: 30))
         XCTAssertFalse(BatteryGuard.recovered(level: -1, isCharging: false, thresholdPercent: 30))
+        XCTAssertTrue(BatteryGuard.recovered(level: 0.10, isCharging: false, thresholdPercent: 0),
+                      "the guard turned off recovers at once")
+    }
+}
+
+/// The 1.4.0 audit's tracker findings: one delta fed everywhere, revisited
+/// dates, unreadable stores.
+final class UsageAuditTests: XCTestCase {
+    func testAddDeltaFilesByDayAndRollsForwardOnly() {
+        var tracker = UsageTracker(now: Date(timeIntervalSince1970: 1_800_000_000))
+        let today = tracker.dayStamp
+        tracker.addDelta(DeviceUsage(up: 10, down: 10), for: "a", day: today)
+        XCTAssertEqual(tracker.todayUsage(for: "a"), DeviceUsage(up: 10, down: 10))
+        // The before-midnight part of a spanning sample: session and all time,
+        // not today.
+        tracker.addDelta(DeviceUsage(up: 5, down: 5), for: "a", day: "2020-01-01")
+        XCTAssertEqual(tracker.todayUsage(for: "a"), DeviceUsage(up: 10, down: 10))
+        XCTAssertEqual(tracker.allTimeUsage(for: "a"), DeviceUsage(up: 15, down: 15))
+        // A later day rolls today over.
+        tracker.addDelta(DeviceUsage(up: 1, down: 1), for: "a", day: "2100-01-01")
+        XCTAssertEqual(tracker.todayUsage(for: "a"), DeviceUsage(up: 1, down: 1))
+        XCTAssertEqual(tracker.dayStamp, "2100-01-01")
+    }
+
+    func testSetTodayReseedsARevisitedDate() {
+        var tracker = UsageTracker(now: Date(timeIntervalSince1970: 1_800_000_000))
+        tracker.setToday(["a": DeviceUsage(up: 90, down: 90)], day: "2026-11-14")
+        XCTAssertEqual(tracker.todayUsage(for: "a").total, 180,
+                       "the cap balance of the revisited date is back")
+        XCTAssertEqual(tracker.dayStamp, "2026-11-14")
+    }
+
+    func testUnreadableTrackerIsNotMissing() {
+        let defaults = UserDefaults(suiteName: "tether.tests.usage.audit")!
+        defaults.removePersistentDomain(forName: "tether.tests.usage.audit")
+        guard case .missing = UsageStore.loadResult(from: defaults) else {
+            return XCTFail("empty defaults are missing")
+        }
+        guard case .unreadable = UsageStore.loadResult(from: defaults, protectedDataAvailable: false) else {
+            return XCTFail("before the first unlock, empty-looking is unreadable")
+        }
+        defaults.set(Data("damaged".utf8), forKey: "tether.usage.v1")
+        guard case .unreadable = UsageStore.loadResult(from: defaults) else {
+            return XCTFail("damaged bytes are unreadable")
+        }
+        XCTAssertEqual(defaults.data(forKey: "tether.usage.v1.corrupt"), Data("damaged".utf8),
+                       "kept aside before anything overwrites it")
     }
 }

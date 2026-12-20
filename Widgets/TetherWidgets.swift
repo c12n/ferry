@@ -32,14 +32,23 @@ struct SnapshotProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (SnapshotEntry) -> Void) {
-        completion(SnapshotEntry(date: Date(), snapshot: WidgetSnapshotStore.load()))
+        let now = Date()
+        completion(SnapshotEntry(date: now, snapshot: WidgetSnapshotStore.load()?.staleAdjusted(now: now)))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<SnapshotEntry>) -> Void) {
-        // The app reloads the timeline on every state change; this half-hour fallback
-        // only keeps a stale snapshot from sitting there forever.
-        let entry = SnapshotEntry(date: Date(), snapshot: WidgetSnapshotStore.load())
-        completion(Timeline(entries: [entry], policy: .after(Date().addingTimeInterval(30 * 60))))
+        // The app reloads the timeline on every state change. A sharing snapshot
+        // also gets a second entry at its heartbeat's expiry, so a killed app's
+        // "Sharing" flips to not sharing on its own instead of sitting there; the
+        // half-hour fallback covers the rest.
+        let now = Date()
+        let snapshot = WidgetSnapshotStore.load()
+        var entries = [SnapshotEntry(date: now, snapshot: snapshot?.staleAdjusted(now: now))]
+        if let snapshot, snapshot.isSharingFresh(now: now) {
+            let expiry = snapshot.heartbeatAt.addingTimeInterval(WidgetSnapshot.heartbeatFreshFor)
+            entries.append(SnapshotEntry(date: expiry, snapshot: snapshot.staleAdjusted(now: expiry)))
+        }
+        completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(30 * 60))))
     }
 }
 

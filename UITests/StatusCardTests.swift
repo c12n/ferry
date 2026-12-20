@@ -14,14 +14,14 @@ final class StatusCardTests: TetherUITestCase {
         launch(.waiting)
         XCTAssertFalse(element("traffic.speeds").exists)
         XCTAssertFalse(app.staticTexts["DEVICES"].exists)
-        XCTAssertTrue(reveal(element("add.qr")).exists, "it leads with the code for a device")
+        XCTAssertTrue(reveal(element("add.open")).exists, "adding a device is one tap away")
     }
 
     func testNoDevicesSaysNobodyUsesTetherYet() {
         launch(.noDevices)
         XCTAssertEqual(label(of: "status.title"), "Sharing")
         XCTAssertEqual(label(of: "status.headline"), "Hotspot is on, no device is using Ferry yet")
-        XCTAssertFalse(element("status.howToConnect").exists, "the code is on the main screen, so nothing to open")
+        XCTAssertFalse(element("status.howToConnect").exists)
     }
 
     /// The hotspot is on but WireGuard can't start (keys locked after a restart), so nothing is shared.

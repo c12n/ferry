@@ -14,10 +14,12 @@
 </p>
 
 <p align="center">
-  📥 <a href="https://github.com/c12n/ferry/releases/latest"><b>Download v1.2.0</b></a> | 🧭 <a href="#-how-it-works"><b>How it works</b></a> | ❓ <a href="#-faq"><b>FAQ</b></a> | 🐛 <a href="https://github.com/c12n/ferry/issues"><b>Report an issue</b></a>
+  📥 <a href="https://github.com/c12n/ferry/releases/latest"><b>Download v1.4.0</b></a> | 🧭 <a href="#-how-it-works"><b>How it works</b></a> | ❓ <a href="#-faq"><b>FAQ</b></a> | 🐛 <a href="https://github.com/c12n/ferry/issues"><b>Report an issue</b></a>
 </p>
 
-`v1.2.0` | Latest release | Ten additions: approve-new-device mode, a Control Center and Lock Screen control plus interactive widget buttons, per-device speed limits, a billing cycle with a monthly cap and warnings, per-day usage history with a chart and CSV export, encrypted backup and restore, a session summary when sharing stops, timed pauses that end on their own, an Apple Watch companion, and one-time guest codes. Bundle ID unchanged, so paired devices, settings and usage carry over.
+`v1.4.0` | Latest release | Everything upstream Tether added since v1.2.0, rolled in: IPv6-only carrier support, a browser config page for adding devices, DNS through Ferry with your choice of resolver, share only through your VPN, local-network blocking, a proxy for paired devices that cannot run WireGuard, connection quality and carrier ping, share only while charging, Shortcuts device actions, restore preview, dark and tinted icons, and privacy manifests. Plus a full three-model code audit with every confirmed bug fixed: approval and guest codes can no longer pass traffic before approval, guests cannot reach the iPhone itself, usage history cannot be wiped by a locked phone, and a plain backup file can no longer replace your keys. Bundle ID unchanged, so paired devices, settings and usage carry over.
+
+`v1.2.0` | Ten additions: approve-new-device mode, a Control Center and Lock Screen control plus interactive widget buttons, per-device speed limits, a billing cycle with a monthly cap and warnings, per-day usage history with a chart and CSV export, encrypted backup and restore, a session summary when sharing stops, timed pauses that end on their own, an Apple Watch companion, and one-time guest codes. Bundle ID unchanged, so paired devices, settings and usage carry over.
 
 `v1.1.1` | Tether is now called Ferry: same app, new name, to avoid confusion with other products called Tether. Bundle ID unchanged, so paired devices, settings and usage carry over.
 
@@ -55,6 +57,10 @@
 | **Usage history and CSV**<br>Per-day usage per device, kept for about a year, with a stacked chart of the last 30 days and a CSV export that opens in any spreadsheet. | **Encrypted backup and restore**<br>Back up the server key, devices, settings and the denied list into one file, encrypted with a password you choose. Restore replaces the setup; denied keys stay denied. |
 | **Session summary**<br>When sharing stops, you get the session at a glance: how long it ran, how many devices used data and how much. On the Lock Screen for a while, or as a notification when Ferry was in the background. | **Timed pause**<br>Pause a device for 15 minutes, an hour, until tomorrow, or until you resume it. A timed pause ends by itself, by the clock, even if Ferry is suspended at the time. |
 | **Apple Watch companion**<br>Sharing state, connected devices, live speeds while the watch app is open, and a Stop button. The Live Activity also appears in the watch's Smart Stack on watchOS 11. | **One-time guest codes**<br>A QR code that works once, for one device, and only for 10 minutes: whoever uses it gets 4 hours. The code cannot be shown again, is hidden while the screen is recorded, and a code that lapses unused can never be used. |
+| **IPv6-only carriers**<br>On carriers that hand the hotspot an IPv6 address only, Ferry listens there too and the QR code and config page point devices at the right place. A device holding an old config is told it needs a new one instead of failing quietly. | **Add a device from its browser**<br>Join the hotspot, open the config page on the device itself, and download its ready-made WireGuard config. No camera needed, and the page only ever hands out the next device's config while you have Add open. |
+| **DNS through Ferry**<br>Devices ask Ferry for DNS, and Ferry asks the resolver you pick: Cloudflare, Cloudflare malware filtering, Quad9, AdGuard, your own Control D profile, or an address you type. A paused or capped device gets no answers. | **Share only through your VPN**<br>Optionally, devices only get internet while the iPhone's VPN is actually carrying traffic. If the VPN drops, sharing holds instead of leaking around it. |
+| **Local networks stay private**<br>Optionally keep shared devices out of your home network while they use your internet. The iPhone itself, hotspot neighbours and tunnel addresses are always out of reach. | **Proxy for paired devices**<br>For a device that cannot run WireGuard, Ferry can run an HTTP and SOCKS5 proxy on the hotspot, with a PAC file for automatic setup. Only paired, approved devices may use it, and approval, pause, caps and speed limits apply exactly as they do to the tunnel. Off by default. |
+| **Connection quality**<br>Each device shows its link quality to the iPhone, and the main screen shows carrier ping, jitter and loss, so a slow session can be blamed on the right hop. | **Share only while charging**<br>The battery guard gains a strictest setting: sharing stops when you unplug and picks back up when you plug in again. |
 
 ---
 
@@ -135,6 +141,18 @@ If it runs WireGuard, it can share through Ferry. WireGuard has official apps fo
 - Timed pauses: 15 minutes, 1 hour, until tomorrow, or until resumed
 - An Apple Watch companion (status and Stop), and the Live Activity in the watch Smart Stack
 - One-time guest codes: one device, 10 minutes to use, 4 hours of access
+
+**v1.4.0**
+
+- Everything upstream Tether added since v1.2.0, rolled in and adapted to Ferry's rules
+- IPv6-only carrier support, with stale configs called out instead of failing quietly
+- Add a device from its own browser: join the hotspot, open the config page, download the config
+- DNS through Ferry, with Cloudflare, Quad9, AdGuard, Control D or your own resolver
+- Share only through your VPN, and optionally keep shared devices out of your local networks
+- A proxy for paired devices that cannot run WireGuard: HTTP and SOCKS5 with a PAC file, off by default, governed by the same approval, pause, caps and speed limits as the tunnel
+- Connection quality per device, plus carrier ping, jitter and loss
+- Share only while charging, Shortcuts actions to list, pause and resume devices, restore preview, open a backup from Files, Mail or AirDrop, dark and tinted icons, privacy manifests, accessibility fixes
+- A full three-model code audit (ChatGPT, Claude and Gemini) with every confirmed bug fixed, including approval and guest-code bypasses, guest isolation gaps, usage-history loss on a locked phone, and backup files that could replace keys or crash the app
 
 Nothing further is announced yet. Ideas are welcome in [Issues](https://github.com/c12n/ferry/issues).
 

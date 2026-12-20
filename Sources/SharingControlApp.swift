@@ -16,8 +16,12 @@ enum SharingControl {
         let controller = model.controller
         let started = await controller.requestStart()
         if started { return true }
-        model.stopKeepAliveAfterFailedStart()
+        // No hotspot: the wait this Start began ends here, sound and all, and the
+        // person is told. A hotspot that is on but not sharing yet (keys locked,
+        // say) keeps the sound: the watcher retries, and stopping it would
+        // suspend Ferry before the retry.
         if !model.running {
+            model.stopKeepAliveAfterFailedStart()
             model.notifyHotspotNeeded()
         }
         return false
@@ -30,7 +34,6 @@ enum SharingControl {
     /// Whether Ferry is sharing, for the control's shown state. Only as fresh as
     /// the snapshot's heartbeat: an app that stopped writing isn't sharing.
     static func isSharing(now: Date = Date()) -> Bool {
-        guard let snapshot = WidgetSnapshotStore.load() else { return false }
-        return snapshot.isSharing && now.timeIntervalSince(snapshot.heartbeatAt) < 20
+        WidgetSnapshotStore.load()?.isSharingFresh(now: now) ?? false
     }
 }

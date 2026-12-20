@@ -2,9 +2,16 @@ import CryptoKit
 import Foundation
 import Security
 
-/// Where Ferry listens. The hotspot always gives the iPhone 172.20.10.1.
+/// Where Ferry listens. The hotspot always gives the iPhone 172.20.10.1. On a carrier that
+/// gives it IPv6 only, devices that take no IPv4 reach it at its IPv6 address on the hotspot
+/// instead, see Interfaces.
 enum Hotspot {
     static let host = "172.20.10.1"
+
+    /// A host with its port, as a config's Endpoint line takes it: an IPv6 address in brackets.
+    static func withPort(_ host: String, _ port: UInt16) -> String {
+        host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+    }
 }
 
 /// The WireGuard way in: each device gets its own key and an address inside the tunnel, and
@@ -14,7 +21,11 @@ struct WireGuardSetup: Codable, Equatable {
     static let port: UInt16 = 51820
     /// The same as MTU in WireGuard/server.go.
     static let mtu = 1420
-    static let dns = "1.1.1.1"
+    /// Every config names Ferry itself as its DNS server, and Ferry asks the server picked
+    /// in Settings (see DNSChoice and WireGuard/dns.go), so a change reaches every device
+    /// at once. A device added before this kept the server its config names (1.1.1.1):
+    /// Ferry can't change what a device imported, and its lookups still work as they did.
+    static let dns = DNSChoice.ferryServer
     private static let subnet = "10.7.0."
 
     /// Whether a device may pass traffic without asking first. Devices paired before
@@ -93,6 +104,12 @@ struct WireGuardSetup: Codable, Equatable {
         var kind: Kind = .other
         /// Set for a one-time guest pass device (see `addGuestPass`).
         var guestPass: GuestPass?
+        /// Where this device's config points: 172.20.10.1, or the iPhone's IPv6 hotspot address
+        /// on a carrier that gives it IPv6 only. Nil for a device saved before Ferry kept it, or
+        /// one that has never connected. The IPv6 address changes with each cellular session, so
+        /// a config pointing at an old one can't connect until the device is added again (see
+        /// Model.needsNewConfig).
+        var host: String?
 
         /// Has the guest's time run out by `now`? A guest pass that was used stops at
         /// its access date, like a guest's own date.
@@ -116,7 +133,7 @@ struct WireGuardSetup: Codable, Equatable {
 
         private enum CodingKeys: String, CodingKey {
             case id, name, privateKey, publicKey, address, expiresAt, paused, pauseReason, pausedUntil
-            case approval, capBytes, downLimitBps, upLimitBps, kind, guestPass
+            case approval, capBytes, downLimitBps, upLimitBps, kind, guestPass, host
         }
 
         /// Setups saved before guests, pausing and caps existed have none of those keys, and
@@ -147,6 +164,7 @@ struct WireGuardSetup: Codable, Equatable {
             upLimitBps = try box.decodeIfPresent(UInt64.self, forKey: .upLimitBps)
             kind = try box.decodeIfPresent(Kind.self, forKey: .kind) ?? .other
             guestPass = try box.decodeIfPresent(GuestPass.self, forKey: .guestPass)
+            host = try box.decodeIfPresent(String.self, forKey: .host)
         }
 
         /// Hand-written with the decoder (a custom `init(from:)` in the body stops the
@@ -161,7 +179,7 @@ struct WireGuardSetup: Codable, Equatable {
             try box.encode(publicKey, forKey: .publicKey)
             try box.encode(address, forKey: .address)
             try box.encodeIfPresent(expiresAt, forKey: .expiresAt)
-            try box.encode(pausedUntil != nil, forKey: .paused)
+            try box.encode(pausedUntil.map { $0 > Date() } ?? false, forKey: .paused)
             try box.encodeIfPresent(pausedUntil, forKey: .pausedUntil)
             try box.encode(approval, forKey: .approval)
             try box.encodeIfPresent(capBytes, forKey: .capBytes)
@@ -169,12 +187,13 @@ struct WireGuardSetup: Codable, Equatable {
             try box.encodeIfPresent(upLimitBps, forKey: .upLimitBps)
             try box.encode(kind, forKey: .kind)
             try box.encodeIfPresent(guestPass, forKey: .guestPass)
+            try box.encodeIfPresent(host, forKey: .host)
         }
 
         init(id: UUID = UUID(), name: String, privateKey: Data, publicKey: Data, address: String,
              expiresAt: Date? = nil, pausedUntil: Date? = nil, approval: Approval = .approved,
              capBytes: UInt64? = nil, downLimitBps: UInt64? = nil, upLimitBps: UInt64? = nil,
-             kind: Kind = .other, guestPass: GuestPass? = nil) {
+             kind: Kind = .other, guestPass: GuestPass? = nil, host: String? = nil) {
             self.id = id
             self.name = name
             self.privateKey = privateKey
@@ -188,6 +207,7 @@ struct WireGuardSetup: Codable, Equatable {
             self.upLimitBps = upLimitBps
             self.kind = kind
             self.guestPass = guestPass
+            self.host = host
         }
     }
 
@@ -236,13 +256,22 @@ struct WireGuardSetup: Codable, Equatable {
         if ready == nil { ready = newPeer() }
     }
 
+    /// A new ready device with a new key, in place of the old one: Add a device opened, and a
+    /// code from an earlier window must never work again (see AddWindow). The old key is gone
+    /// from the setup, so the server refuses it once it's told.
+    mutating func replaceReady() {
+        ready = nil
+        prepareReady()
+    }
+
     /// The ready device connected for the first time from `address`: it's listed from now on, and
     /// a new one is ready for the next device. False when `address` isn't the ready device's.
     /// With approval mode on, the claimed device starts out `.pending` (see AccessControl).
-    mutating func claimReady(address: String, approval: Approval = .approved) -> Bool {
+    mutating func claimReady(address: String, approval: Approval = .approved, host: String = Hotspot.host) -> Bool {
         guard var peer = ready, peer.address == address else { return false }
         peer.name = freeName("Device")
         peer.approval = approval
+        peer.host = host
         // The code has been scanned and used; the key has done its job. Blank it, so
         // the saved setup holds no client keys (see Peer.privateKey).
         peer.privateKey = Data()
@@ -262,7 +291,12 @@ struct WireGuardSetup: Codable, Equatable {
     }
 
     mutating func removePeer(_ id: Peer.ID) {
+        // At capacity the ready device was missing (all 253 addresses taken), and
+        // removing one brings the code back in the same save. Below capacity a
+        // missing ready device is missing on purpose, so none is minted here.
+        let wasFull = peers.count >= 253
         peers.removeAll { $0.id == id }
+        if wasFull { prepareReady() }
     }
 
     /// Pauses a device until `until` (`.distantFuture` is until resumed by hand), or
@@ -303,6 +337,15 @@ struct WireGuardSetup: Codable, Equatable {
         peers[i].kind = kind
     }
 
+    /// Points the devices at `addresses` at `host`: they connected from there, so their configs
+    /// point there. For a device saved before Ferry kept where it points, and for one whose
+    /// config was changed by hand to the new address.
+    mutating func pointPeers(_ addresses: Set<String>, at host: String) {
+        for i in peers.indices where addresses.contains(peers[i].address) {
+            peers[i].host = host
+        }
+    }
+
     /// The guests whose time is up by `now`. Model removes them, which revokes their keys.
     func expiredPeers(now: Date) -> [Peer] {
         peers.filter { $0.isExpired(now: now) }
@@ -322,9 +365,13 @@ struct WireGuardSetup: Codable, Equatable {
     /// caller shows the QR code from it and keeps the key in memory only. The saved
     /// copy has no key, so the code can never be shown again or backed up. Nil when
     /// all 253 addresses are taken.
-    mutating func addGuestPass(qrExpiresAt: Date, accessExpiresAt: Date) -> Peer? {
+    mutating func addGuestPass(qrExpiresAt: Date, accessExpiresAt: Date,
+                               approval: Approval = .approved) -> Peer? {
         guard var peer = newPeer() else { return nil }
         peer.name = freeName("Guest")
+        // With approval mode on the pass waits from the moment it exists, not from
+        // when its first handshake is noticed: before that it passed traffic.
+        peer.approval = approval
         peer.guestPass = GuestPass(qrExpiresAt: qrExpiresAt, accessExpiresAt: accessExpiresAt, consumedAt: nil)
         var saved = peer
         saved.privateKey = Data()
@@ -333,9 +380,13 @@ struct WireGuardSetup: Codable, Equatable {
     }
 
     /// Marks a guest pass used: its device connected for the first time at `date`.
-    mutating func consumeGuestPass(_ id: Peer.ID, at date: Date) {
+    /// With approval mode on it also turns pending in the same edit, so consumption
+    /// and the approval wait are saved together or not at all: saved apart, a
+    /// failure between them left a used pass approved for good.
+    mutating func consumeGuestPass(_ id: Peer.ID, at date: Date, approvalMode: Bool = false) {
         guard let i = peers.firstIndex(where: { $0.id == id }), peers[i].guestPass != nil else { return }
         peers[i].guestPass?.consumedAt = date
+        if approvalMode { peers[i].approval = .pending }
     }
 
     /// Guest passes still waiting to be used. Tunnel addresses are finite, so Model
@@ -351,7 +402,9 @@ struct WireGuardSetup: Codable, Equatable {
             peer.guestPass.map { $0.consumedAt == nil && $0.qrExpiresAt <= now } ?? false
         }
         for peer in lapsed { denyKey(peer.publicKey) }
+        let wasFull = peers.count >= 253
         peers.removeAll { peer in lapsed.contains { $0.id == peer.id } }
+        if wasFull { prepareReady() } // the code comes back, as in removePeer
         return lapsed
     }
 
@@ -372,7 +425,7 @@ struct WireGuardSetup: Codable, Equatable {
 
     /// What the device imports, as a QR code or a .conf file. All traffic goes into the tunnel,
     /// IPv6 too, so nothing slips past Ferry onto the hotspot directly.
-    func clientConfig(for peer: Peer) -> String {
+    func clientConfig(for peer: Peer, host: String = Hotspot.host) -> String {
         """
         [Interface]
         PrivateKey = \(peer.privateKey.base64EncodedString())
@@ -382,7 +435,7 @@ struct WireGuardSetup: Codable, Equatable {
 
         [Peer]
         PublicKey = \(serverPublicKey.base64EncodedString())
-        Endpoint = \(Hotspot.host):\(Self.port)
+        Endpoint = \(Hotspot.withPort(host, Self.port))
         AllowedIPs = 0.0.0.0/0, ::/0
         PersistentKeepalive = 25
 
@@ -480,13 +533,32 @@ final class WireGuardDevices {
                 return
             }
             guard var saved = try? JSONDecoder().decode(WireGuardSetup.self, from: data) else { throw Unreadable() }
+            // A device that has connected needs no private key kept: claim
+            // time blanks it now, but a record paired before blanking still
+            // holds one, in the Keychain and in every backup made from it.
+            // Blank those here; a device that never connected (no host yet)
+            // keeps its key so its code can be shown again.
+            var scrubbed = false
+            for i in saved.peers.indices where saved.peers[i].host != nil && !saved.peers[i].privateKey.isEmpty {
+                saved.peers[i].privateKey = Data()
+                scrubbed = true
+            }
+            if scrubbed {
+                // Best effort: if the save fails the scrubbed copy still runs
+                // this launch, and the next launch scrubs again.
+                try? secrets.save(JSONEncoder().encode(saved))
+            }
             if saved.ready == nil {
                 saved.prepareReady()
-                try? secrets.save(JSONEncoder().encode(saved)) // tried again on the next change if it fails
+                // A code that couldn't be saved isn't shown: it would change at the
+                // next launch, and a device paired with it would be stranded. The
+                // paired devices still work; a later change saves a code then.
+                do { try secrets.save(JSONEncoder().encode(saved)) } catch { saved.ready = nil }
             }
             setup = saved
             loadError = nil
         } catch {
+            setup.ready = nil // never publish a code that isn't saved
             loadError = error
         }
     }
@@ -499,20 +571,36 @@ final class WireGuardDevices {
     func reset() {
         setup = .new()
         setup.prepareReady()
-        do { try save(); loadError = nil } catch { loadError = error }
+        do { try save(); loadError = nil } catch { setup.ready = nil; loadError = error }
     }
 
     /// See `WireGuardSetup.claimReady`. False too when it couldn't be saved, and then nothing changes,
     /// so the next sample tries again.
-    func claimReady(address: String, approval: WireGuardSetup.Approval = .approved) -> Bool {
+    func claimReady(address: String, approval: WireGuardSetup.Approval = .approved, host: String = Hotspot.host) -> Bool {
         guard loaded else { return false }
         let before = setup
-        guard setup.claimReady(address: address, approval: approval) else { return false }
+        guard setup.claimReady(address: address, approval: approval, host: host) else { return false }
         do {
             try save()
             return true
         } catch {
             setup = before
+            return false
+        }
+    }
+
+    /// A new code for the next device (see `WireGuardSetup.replaceReady`). False when it
+    /// couldn't be saved, and then there is no code at all until a later try saves one: the old
+    /// code must not come back, so this doesn't roll back like `change` does.
+    @discardableResult
+    func replaceReady() -> Bool {
+        guard loaded else { return false }
+        setup.replaceReady()
+        do {
+            try save()
+            return true
+        } catch {
+            setup.ready = nil
             return false
         }
     }
@@ -547,10 +635,12 @@ final class WireGuardDevices {
     /// Adds a one-time guest pass (see `WireGuardSetup.addGuestPass`). The returned
     /// device carries its private key; the saved one doesn't. Nil when the subnet is
     /// full or the pass couldn't be saved, and then nothing changes.
-    func addGuestPass(qrExpiresAt: Date, accessExpiresAt: Date) -> WireGuardSetup.Peer? {
+    func addGuestPass(qrExpiresAt: Date, accessExpiresAt: Date,
+                      approval: WireGuardSetup.Approval = .approved) -> WireGuardSetup.Peer? {
         guard loaded else { return nil }
         let before = setup
-        guard let peer = setup.addGuestPass(qrExpiresAt: qrExpiresAt, accessExpiresAt: accessExpiresAt) else { return nil }
+        guard let peer = setup.addGuestPass(qrExpiresAt: qrExpiresAt, accessExpiresAt: accessExpiresAt,
+                                            approval: approval) else { return nil }
         do {
             try save()
             return peer
@@ -561,8 +651,19 @@ final class WireGuardDevices {
     }
 
     @discardableResult
-    func consumeGuestPass(_ id: WireGuardSetup.Peer.ID, at date: Date) -> Bool {
-        change { $0.consumeGuestPass(id, at: date) }
+    func consumeGuestPass(_ id: WireGuardSetup.Peer.ID, at date: Date, approvalMode: Bool = false) -> Bool {
+        change { $0.consumeGuestPass(id, at: date, approvalMode: approvalMode) }
+    }
+
+    /// Denies a device's key and removes it in one save: apart, a failure or a
+    /// process exit between them left a denied device that could be approved
+    /// again, or a removal with no denial to stop a restore bringing it back.
+    @discardableResult
+    func denyAndRemove(_ id: WireGuardSetup.Peer.ID) -> Bool {
+        change { setup in
+            if let peer = setup.peers.first(where: { $0.id == id }) { setup.denyKey(peer.publicKey) }
+            setup.removePeer(id)
+        }
     }
 
     /// Removes guest passes whose code lapsed unused. Empty when there were none or
@@ -586,11 +687,16 @@ final class WireGuardDevices {
     /// be saved, and then nothing changes.
     @discardableResult
     func replaceSetup(_ newSetup: WireGuardSetup) -> Bool {
-        guard loaded else { return false }
+        // Restoring a backup is also the way back from a setup this version
+        // can't decode, so that state doesn't block it. A setup that merely
+        // can't be read yet (Keychain locked) still does: replacing it would
+        // destroy the working keys behind the lock.
+        guard loaded || needsReset else { return false }
         let before = setup
         setup = newSetup
         do {
             try save()
+            loadError = nil
             return true
         } catch {
             setup = before
@@ -611,6 +717,12 @@ final class WireGuardDevices {
     @discardableResult
     func setKind(_ id: WireGuardSetup.Peer.ID, to kind: WireGuardSetup.Kind) -> Bool {
         change { $0.setPeerKind(id, to: kind) }
+    }
+
+    /// False when the change couldn't be saved, and then nothing changes.
+    @discardableResult
+    func point(_ addresses: Set<String>, at host: String) -> Bool {
+        change { $0.pointPeers(addresses, at: host) }
     }
 
     private func change(_ apply: (inout WireGuardSetup) -> Void) -> Bool {

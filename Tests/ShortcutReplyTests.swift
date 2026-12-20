@@ -44,4 +44,36 @@ final class ShortcutReplyTests: XCTestCase {
         XCTAssertEqual(ShortcutReply.start(State(running: true, connected: 0), keptAlive: false),
                        "Ferry couldn't keep running in the background. Open it once.")
     }
+
+    func testDevicesListsNameAndStatus() {
+        let devices = [ShortcutReply.Device(id: UUID(), name: "iPad", status: "Connected"),
+                       ShortcutReply.Device(id: UUID(), name: "Pixel", status: "Waiting for approval")]
+        XCTAssertEqual(ShortcutReply.devices(devices), "iPad: Connected\nPixel: Waiting for approval")
+        XCTAssertEqual(ShortcutReply.devices([]), "Ferry has no devices yet. Add one in Ferry.")
+        XCTAssertEqual(ShortcutReply.devices(nil), ShortcutReply.unreadable)
+    }
+
+    func testPauseLengthsMatchThePauseMenu() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(ShortcutReply.PauseLength.quarterHour.until(from: now), now.addingTimeInterval(900))
+        XCTAssertEqual(ShortcutReply.PauseLength.hour.until(from: now), now.addingTimeInterval(3600))
+        XCTAssertEqual(ShortcutReply.PauseLength.untilResumed.until(from: now), .distantFuture)
+        let tomorrow = ShortcutReply.PauseLength.untilTomorrow.until(from: now)
+        XCTAssertGreaterThan(tomorrow, now)
+        XCTAssertLessThanOrEqual(tomorrow.timeIntervalSince(now), 86_400)
+    }
+
+    func testPausedAndResumedSayApprovalStillWaits() {
+        XCTAssertEqual(ShortcutReply.paused("iPad", until: "Jan 1, 2027 at 9:00 AM", wasPaused: false),
+                       "iPad is paused until Jan 1, 2027 at 9:00 AM.")
+        XCTAssertEqual(ShortcutReply.paused("iPad", until: nil, wasPaused: true),
+                       "iPad was already paused. It's now paused until you resume it.")
+        XCTAssertTrue(ShortcutReply.paused("iPad", until: nil, wasPaused: false, waitingForApproval: true)
+            .contains("still waiting for approval"))
+        XCTAssertEqual(ShortcutReply.resumed("iPad"), "iPad can connect again.")
+        XCTAssertTrue(ShortcutReply.resumed("iPad", waitingForApproval: true)
+            .contains("still waiting for approval"))
+        XCTAssertEqual(ShortcutReply.notPaused("iPad"), "iPad isn't paused.")
+        XCTAssertEqual(ShortcutReply.gone("iPad"), "Ferry has no device called iPad any more.")
+    }
 }

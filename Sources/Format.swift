@@ -21,12 +21,17 @@ enum Format {
         let seconds = until.timeIntervalSince(now)
         if seconds <= 0 { return "Expired" }
         if seconds < 60 { return "Under a minute left" }
-        let minutes = Int(seconds / 60)
+        let minutes = Int(min(seconds / 60, 60 * 24 * 366 * 100)) // a far date must not trap
         if minutes < 60 { return "\(minutes) min left" }
         let hours = minutes / 60, mins = minutes % 60
         if hours < 24 { return mins > 0 ? "\(hours) h \(mins) min left" : "\(hours) h left" }
         let days = hours / 24, h = hours % 24
         return h > 0 ? "\(days) d \(h) h left" : "\(days) d left"
+    }
+
+    /// A ping time: "Under 1 ms" or "12 ms".
+    static func milliseconds(_ ms: Double) -> String {
+        ms < 0.5 ? "Under 1 ms" : "\(Int(ms.rounded())) ms"
     }
 
     private static let dateTime: DateFormatter = {

@@ -14,27 +14,59 @@ struct UsageHistoryView: View {
         return formatter
     }()
 
-    /// The last 30 recorded days, oldest first.
+    private static let titleFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        return formatter
+    }()
+
+    /// The recorded days inside the last 30 calendar days, oldest first: a true
+    /// window, so a quiet month doesn't stretch "last 30 days" over a season.
     private var days: [String] {
-        Array(model.history.recordedDays.suffix(30))
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        guard let first = calendar.date(byAdding: .day, value: -29, to: today) else {
+            return model.history.recordedDays
+        }
+        let from = UsageTracker.stamp(for: first, calendar: calendar)
+        let to = UsageTracker.stamp(for: today, calendar: calendar)
+        return model.history.recordedDays.filter { $0 >= from && $0 <= to }
     }
 
-    private func name(for peerID: String) -> String {
+    private func deviceName(for peerID: String) -> String {
         if let peer = model.wireGuardPeers.first(where: { $0.id.uuidString == peerID }) { return peer.name }
         return model.history.names[peerID] ?? "Device"
     }
 
     /// The five devices with the most usage in the window; the rest are "Other".
     private var topPeers: [String] {
-        let totals = model.history.allPeers.map { (id: $0, total: model.history.allTime(peer: $0).total) }
-        return totals.sorted { $0.total > $1.total }.prefix(5).map(\.id)
+        var totals: [String: UInt64] = [:]
+        for day in days {
+            for peer in model.history.peers(onDay: day) {
+                totals[peer, default: 0] += model.history.usage(onDay: day, peer: peer).total
+            }
+        }
+        return totals.sorted { $0.value > $1.value }.prefix(5).map(\.key)
+    }
+
+    /// The chart series name for a device. Two devices can share a name (two
+    /// guests, say), and a device can be called Other: series are told apart
+    /// with a number so their bars never merge into one colour.
+    private func seriesName(for peerID: String, among top: [String]) -> String {
+        let name = deviceName(for: peerID)
+        let sharing = top.filter { deviceName(for: $0) == name }
+        if name != "Other", sharing.count <= 1 { return name }
+        let place = (sharing.firstIndex(of: peerID) ?? 0) + 1
+        return "\(name) (\(place))"
     }
 
     private struct Bar: Identifiable {
         let day: Date
+        /// The peer's id, or "other" for the aggregate: names repeat, ids don't.
+        let peerID: String
         let device: String
         let bytes: UInt64
-        var id: String { "\(day.timeIntervalSince1970)-\(device)" }
+        var id: String { "\(day.timeIntervalSince1970)-\(peerID)" }
     }
 
     private var bars: [Bar] {
@@ -48,12 +80,15 @@ struct UsageHistoryView: View {
                 let used = model.history.usage(onDay: day, peer: peer).total
                 guard used > 0 else { continue }
                 if top.contains(peer) {
-                    out.append(Bar(day: noon, device: name(for: peer), bytes: used))
+                    out.append(Bar(day: noon, peerID: peer,
+                                   device: seriesName(for: peer, among: top), bytes: used))
                 } else {
                     other += used
                 }
             }
-            if other > 0 { out.append(Bar(day: noon, device: "Other", bytes: other)) }
+            if other > 0 {
+                out.append(Bar(day: noon, peerID: "other", device: "Other", bytes: other))
+            }
         }
         return out
     }
@@ -66,26 +101,35 @@ struct UsageHistoryView: View {
                         .foregroundStyle(.secondary)
                 }
             } else {
-                Section {
-                    Chart(bars) { bar in
-                        BarMark(x: .value("Day", bar.day, unit: .day),
-                                y: .value("Usage", bar.bytes))
-                            .foregroundStyle(by: .value("Device", bar.device))
+                if days.isEmpty {
+                    Section {
+                        Text(model.history.days.isEmpty
+                             ? "No per-day history yet. The totals below are from before per-day records."
+                             : "Nothing recorded in the last 30 days.")
+                            .foregroundStyle(.secondary)
                     }
-                    .chartYAxis {
-                        AxisMarks { value in
-                            AxisGridLine()
-                            AxisValueLabel {
-                                if let bytes = value.as(UInt64.self) {
-                                    Text(Format.bytes(bytes))
+                } else {
+                    Section {
+                        Chart(bars) { bar in
+                            BarMark(x: .value("Day", bar.day, unit: .day),
+                                    y: .value("Usage", bar.bytes))
+                                .foregroundStyle(by: .value("Device", bar.device))
+                        }
+                        .chartYAxis {
+                            AxisMarks { value in
+                                AxisGridLine()
+                                AxisValueLabel {
+                                    if let bytes = value.as(UInt64.self) {
+                                        Text(Format.bytes(bytes))
+                                    }
                                 }
                             }
                         }
+                        .frame(height: 180)
+                        .accessibilityLabel("Usage per day for the last 30 days")
+                    } header: {
+                        Text("Last 30 days")
                     }
-                    .frame(height: 180)
-                    .accessibilityLabel("Usage per day for the last 30 days")
-                } header: {
-                    Text("Last 30 days")
                 }
 
                 if let csvFile {
@@ -104,32 +148,49 @@ struct UsageHistoryView: View {
                         ForEach(model.history.peers(onDay: day), id: \.self) { peer in
                             let used = model.history.usage(onDay: day, peer: peer)
                             if used.total > 0 {
-                                LabeledContent(name(for: peer), value: Format.bytes(used.total))
+                                LabeledContent(deviceName(for: peer), value: Format.bytes(used.total))
                             }
                         }
                     } header: {
                         Text(dayTitle(day))
                     }
                 }
+
+                if !model.history.legacy.isEmpty {
+                    Section {
+                        ForEach(model.history.legacy.keys.sorted { deviceName(for: $0) < deviceName(for: $1) },
+                                id: \.self) { peer in
+                            if let used = model.history.legacy[peer], used.total > 0 {
+                                LabeledContent(deviceName(for: peer), value: Format.bytes(used.total))
+                            }
+                        }
+                    } header: {
+                        Text("Before per-day records")
+                    } footer: {
+                        Text("Usage from before per-day history, and days older than the history keeps. Counted in all-time totals, in no single day.")
+                    }
+                }
             }
         }
         .navigationTitle("Usage history")
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            csvFile = Self.writeCSV(history: model.history)
+        // Written off the main actor, and again when the history changes, so
+        // the export never lags what the screen shows.
+        .task(id: model.history) {
+            let history = model.history
+            csvFile = await Task.detached(priority: .utility) {
+                Self.writeCSV(history: history)
+            }.value
         }
     }
 
     private func dayTitle(_ stamp: String) -> String {
         guard let date = Self.dayFormatter.date(from: stamp) else { return stamp }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        return formatter.string(from: date)
+        return Self.titleFormatter.string(from: date)
     }
 
-    /// The CSV is written off the main thread's way once, when the screen opens:
-    /// it can cover over a year of days.
-    private static func writeCSV(history: UsageHistory) -> URL? {
+    /// The CSV file for the share sheet: it can cover over a year of days.
+    private nonisolated static func writeCSV(history: UsageHistory) -> URL? {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("Ferry-usage.csv")
         do {
             try UsageCSV.document(history: history).write(to: url, atomically: true, encoding: .utf8)

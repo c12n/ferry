@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MainView: View {
     @ObservedObject private var model = Model.shared
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         NavigationStack {
@@ -25,8 +26,43 @@ struct MainView: View {
                     }
                 }
 
-                // Above the QR code, so a reason it doesn't work and the way out are both here.
+                // Above Add a device, so a reason it doesn't work and the way out are both here.
                 WireGuardProblemSection(model: model)
+
+                if model.localNetworkDenied {
+                    Section {
+                        LocalNetworkWarning(id: "localNetwork")
+                    } header: {
+                        Text("Local Network is off for Ferry")
+                    }
+                }
+
+                if model.staleConfigShown {
+                    Section {
+                        Label("A device is trying to connect with a config that no longer works. Delete its tunnel in WireGuard and add it again.",
+                              systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier("staleConfig")
+                    }
+                }
+
+                if model.blockedWithoutVPN {
+                    Section {
+                        Label {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(VPNText.keptOutLine(onlyFamily: model.vpnReading.onlyFamily))
+                                Text(VPNText.blocked(onlyFamily: model.vpnReading.onlyFamily))
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        } icon: {
+                            Image(systemName: "lock.shield").foregroundStyle(.orange)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("vpn.keptOut")
+                    } header: {
+                        Text("Devices kept out")
+                    }
+                }
 
                 if model.batteryBlocked {
                     Section {
@@ -50,6 +86,8 @@ struct MainView: View {
                     } footer: {
                         Text("Stops Ferry only. Personal Hotspot stays on, and sharing starts again when the hotspot is next turned on, or when you open Ferry.")
                     }
+
+                    CarrierSection(model: model)
                 }
 
                 if !model.pendingDevices.isEmpty {
@@ -79,49 +117,20 @@ struct MainView: View {
                     Section("Devices") {
                         ForEach(model.wireGuardPeers) { peer in
                             NavigationLink { DeviceView(model: model, peer: peer) } label: {
-                                // A plain row: LabeledContent with a Label on its right grows several
-                                // rows tall inside a NavigationLink on iOS 27.
-                                HStack(spacing: 12) {
-                                    Image(systemName: peer.kind.symbol)
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 24)
-                                        .accessibilityHidden(true)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(peer.name)
-                                        let caption = deviceCaption(peer, model: model)
-                                        if !caption.isEmpty {
-                                            if model.block(for: peer) != nil {
-                                                Text(caption)
-                                                    .font(.caption)
-                                                    .foregroundStyle(.orange)
-                                            } else {
-                                                Text(caption)
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                    }
-                                    Spacer()
-                                    if peer.approval == .pending {
-                                        Label("Waiting", systemImage: "hand.raised.fill")
-                                            .font(.subheadline)
-                                            .foregroundStyle(.orange)
-                                    } else if let block = model.block(for: peer) {
-                                        Label(blockLabel(block), systemImage: "pause.circle.fill")
-                                            .font(.subheadline)
-                                            .foregroundStyle(.orange)
-                                    } else {
-                                        ConnectedLabel(connected: model.wireGuardConnected.contains(peer.address))
-                                            .font(.subheadline)
-                                    }
-                                }
+                                deviceRow(peer)
                             }
                             .accessibilityIdentifier("device.\(peer.name)")
                         }
                     }
+                }
 
+                // Kept reachable while retained history exists, even with no
+                // devices left: the history and its CSV are the record of what
+                // was used, and removing the last device must not hide them.
+                if !model.wireGuardPeers.isEmpty || !model.history.isEmpty
+                    || model.usageTodayTotal.total > 0 {
                     Section("Usage") {
-                        LabeledContent("Today", value: Format.bytes(model.usage.todayTotal().total))
+                        LabeledContent("Today", value: Format.bytes(model.usageTodayTotal.total))
                         LabeledContent("This session", value: Format.bytes(model.usage.sessionTotal().total))
                         LabeledContent("Billing cycle", value: cycleValue)
                         NavigationLink {
@@ -136,6 +145,19 @@ struct MainView: View {
                 if model.speedHistory.count > 1 {
                     Section("Speed history") {
                         SpeedHistoryChart(samples: model.speedHistory)
+                    }
+                }
+
+                if !model.hotspotNeighbors.isEmpty {
+                    Section {
+                        ForEach(model.hotspotNeighbors, id: \.self) { address in
+                            Label(address, systemImage: "wifi")
+                                .accessibilityIdentifier("neighbor.\(address)")
+                        }
+                    } header: {
+                        Text("On the hotspot, not using Ferry")
+                    } footer: {
+                        Text("These devices joined the hotspot but aren't using Ferry, so their traffic isn't shared. Add them with Add a device, or leave them be.")
                     }
                 }
 
@@ -160,6 +182,69 @@ struct MainView: View {
                         Text("100 GB").tag(UInt64(100_000_000_000) as UInt64?)
                     }
                     .accessibilityIdentifier("settings.monthlyCap")
+                    Picker("DNS server", selection: $model.dnsChoice) {
+                        ForEach(DNSChoice.allCases, id: \.self) { choice in
+                            Text(choice.label).tag(choice)
+                        }
+                    }
+                    .accessibilityIdentifier("settings.dns")
+                    if model.dnsChoice == .other {
+                        TextField("DNS servers", text: $model.dnsOther)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .accessibilityIdentifier("settings.dnsOther")
+                        if !model.dnsOther.isEmpty, DNSChoice.servers(typed: model.dnsOther) == nil {
+                            Text("One or two IPv4 addresses, like 9.9.9.10. Until then, Ferry asks 1.1.1.1.")
+                                .font(.footnote).foregroundStyle(.orange)
+                                .accessibilityIdentifier("settings.dnsOtherProblem")
+                        }
+                    }
+                    if model.dnsChoice == .controlD {
+                        TextField("Control D profile", text: $model.dnsControlD)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .accessibilityIdentifier("settings.dnsControlD")
+                        if !model.dnsControlD.isEmpty, DNSChoice.controlD(typed: model.dnsControlD) == nil {
+                            Text("The profile ID from your Control D dashboard, like ab12cd34ef. Until then, Ferry asks 1.1.1.1.")
+                                .font(.footnote).foregroundStyle(.orange)
+                                .accessibilityIdentifier("settings.dnsControlDProblem")
+                        }
+                    }
+                    Toggle("Only share through a VPN", isOn: $model.onlyThroughVPN)
+                        .accessibilityIdentifier("settings.onlyThroughVPN")
+                    if model.onlyThroughVPN {
+                        LabeledContent("Now", value: VPNText.now(vpn: model.vpnReading.vpn != nil, onlyFamily: model.vpnReading.onlyFamily, onlyThroughVPN: model.onlyThroughVPN))
+                            .accessibilityIdentifier("settings.vpnNow")
+                    }
+                    Toggle("Reach the iPhone's local networks", isOn: $model.localNetworksAllowed)
+                        .accessibilityIdentifier("settings.localNetworks")
+                    Toggle("Proxy for paired devices", isOn: $model.proxyOn)
+                        .accessibilityIdentifier("settings.proxy")
+                    if model.proxyOn {
+                        ForEach(Array(model.pageHosts.enumerated()), id: \.offset) { index, host in
+                            LabeledContent(index == 0 ? "Proxy server" : "Proxy server (IPv6)",
+                                           value: ProxyAddress.server(host: host))
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier(index == 0 ? "settings.proxyServer" : "settings.proxyServer6")
+                        }
+                        LabeledContent("Proxy port", value: String(ProxyAddress.port))
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("settings.proxyPort")
+                        if let host = model.pageHosts.first {
+                            LabeledContent("Automatic proxy (PAC)", value: ProxyAddress.pacURL(host: host))
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("settings.proxyPAC")
+                        }
+                        if model.proxyStats.cantListen {
+                            Text("Something else has the proxy port, so the proxy isn't listening. It tries again while sharing is on.")
+                                .font(.footnote).foregroundStyle(.orange)
+                                .accessibilityIdentifier("settings.proxyCantListen")
+                        } else if model.sharing {
+                            LabeledContent("Proxy connections", value: String(model.proxyStats.open))
+                                .accessibilityIdentifier("settings.proxyOpen")
+                        }
+                    }
                     NavigationLink {
                         BackupView(model: model)
                     } label: {
@@ -169,7 +254,7 @@ struct MainView: View {
                 } header: {
                     Text("Sharing")
                 } footer: {
-                    Text("Approve new devices: a device that connects with the QR code waits, passing no traffic, until you approve it. The monthly cap counts Ferry usage across all devices in the billing cycle; at the cap every device pauses until the next cycle.")
+                    Text("Approve new devices: a device that connects with the QR code waits, passing no traffic, until you approve it. The monthly cap counts Ferry usage across all devices in the billing cycle; at the cap every device pauses until the next cycle. DNS server: devices ask Ferry, and Ferry asks this server, so a change reaches every device at once. A device added before this kept the server its config names. Only share through a VPN: while no VPN carries this iPhone's internet, devices stay connected to Ferry but pass no traffic. Local networks off: devices reach the internet, but not this iPhone's Wi-Fi network, a VPN's private addresses or a Tailscale network. The hotspot itself and Ferry's own addresses are always out of reach. Proxy for paired devices: a device that can set an HTTP or SOCKS5 proxy, but can't run WireGuard, points it at the proxy server and port above, with no login, or at the PAC address for automatic setup. Add the device with Add a device first, so Ferry knows it: only a paired device Ferry allows can use the proxy, under the same approval, pause, caps and speed limits, and its proxy bytes count as its usage. Apps, games and calls that skip the proxy still go out as hotspot data; WireGuard covers the whole device.")
                 }
 
                 Section {
@@ -183,7 +268,7 @@ struct MainView: View {
                     Picker("Battery guard", selection: $model.batteryThresholdPercent) {
                         Text("Off").tag(0)
                         ForEach(BatteryGuard.levels, id: \.self) { level in
-                            Text("Stop at \(level)%").tag(level)
+                            Text(BatteryGuard.label(for: level)).tag(level)
                         }
                     }
                     .accessibilityIdentifier("settings.batteryGuard")
@@ -199,15 +284,22 @@ struct MainView: View {
                 } header: {
                     Text("Settings")
                 } footer: {
-                    Text("Idle timeout: how long Ferry keeps waiting after the hotspot goes before iOS suspends it. Battery guard stops sharing at the chosen level while on battery.")
+                    Text("Idle timeout: how long Ferry keeps waiting after the hotspot goes before iOS suspends it. Battery guard stops sharing at the chosen level while on battery. When unplugged shares only while charging: unplugging stops sharing, and plugging in starts it again.")
                 }
             }
             // The status card says what this screen is, so the root drops the big title. It's still set,
             // because the screens pushed from here use it for their back button.
             .navigationTitle("Ferry")
             .toolbar(.hidden, for: .navigationBar)
+            .onOpenURL { model.openBackup($0) }
+            .sheet(item: $model.openedBackup) { file in
+                RestoreSheet(model: model, file: file)
+            }
             .sheet(item: $model.sessionSummaryToShow) { record in
                 SessionSummaryView(record: record)
+            }
+            .sheet(isPresented: $model.showsLocalNetworkIntro) {
+                LocalNetworkIntroView(model: model)
             }
         }
     }
@@ -216,7 +308,8 @@ struct MainView: View {
     private var cycleValue: String {
         let range = model.cycleRange()
         let used = Format.bytes(model.cycleUsageTotal(now: Date()))
-        let dates = "\(Self.dayText(range.start)) to \(Self.dayText(range.end))"
+        // The range is half-open; the label names the last day in it.
+        let dates = "\(Self.dayText(range.start)) to \(Self.dayText(BillingCycle.inclusiveEnd(of: range)))"
         if let cap = model.monthlyCapBytes, cap > 0 {
             return "\(used) of \(Format.bytes(cap)) · \(dates)"
         }
@@ -227,14 +320,77 @@ struct MainView: View {
         Binding(get: { model.monthlyCapBytes }, set: { model.monthlyCapBytes = $0 })
     }
 
-    private static func dayText(_ date: Date) -> String {
+    private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "MMM d"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private static func dayText(_ date: Date) -> String {
+        dayFormatter.string(from: date)
     }
 }
 
 /// The short word a blocked device's row shows.
+extension MainView {
+    /// One device row: icon, name and caption, then its status. A plain row:
+    /// LabeledContent with a Label on its right grows several rows tall inside a
+    /// NavigationLink on iOS 27. At accessibility text sizes the status drops
+    /// under the name instead of squeezing both onto one line.
+    @ViewBuilder
+    fileprivate func deviceRow(_ peer: WireGuardSetup.Peer) -> some View {
+        let name = VStack(alignment: .leading, spacing: 2) {
+            Text(peer.name)
+            let caption = deviceCaption(peer, model: model)
+            if !caption.isEmpty {
+                if model.block(for: peer) != nil || model.needsNewConfig(peer) {
+                    Text(caption)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text(caption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        let status = Group {
+            if peer.approval == .pending {
+                Label("Waiting", systemImage: "hand.raised.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+            } else if model.needsNewConfig(peer) {
+                Label("Needs a new config", systemImage: "exclamationmark.triangle")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+            } else if let block = model.block(for: peer) {
+                Label(blockLabel(block), systemImage: "pause.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+            } else {
+                ConnectedLabel(connected: model.wireGuardConnected.contains(peer.address))
+                    .font(.subheadline)
+            }
+        }
+        HStack(spacing: 12) {
+            Image(systemName: peer.kind.symbol)
+                .foregroundStyle(.secondary)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 4) {
+                    name
+                    status
+                }
+            } else {
+                name
+                Spacer()
+                status
+            }
+        }
+    }
+}
+
 func blockLabel(_ block: AccessBlock) -> String {
     switch block {
     case .notApproved: return "Waiting"
@@ -242,6 +398,39 @@ func blockLabel(_ block: AccessBlock) -> String {
     case .dailyCap: return "Cap reached"
     case .monthlyCap: return "Monthly cap"
     case .guestAccessEnded: return "Guest ended"
+    case .keptOutWithoutVPN: return "Kept out"
+    }
+}
+
+/// This iPhone's link to the internet while sharing: the data line's network and ping,
+/// jitter and loss to the devices' DNS server, measured when the main screen shows and on
+/// Measure again (see CarrierQuality). The series ends when the card goes away.
+struct CarrierSection: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        let carrier = model.carrierQuality
+        Section {
+            ForEach(carrier.rows, id: \.id) { row in
+                LabeledContent(row.label, value: row.value)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("carrier.\(row.id)")
+            }
+            if !carrier.measuring {
+                Button(carrier.at == nil && !carrier.noAddress ? "Measure" : "Measure again") {
+                    model.measureCarrier()
+                }
+                .accessibilityIdentifier("carrier.measure")
+            }
+        } header: {
+            Text("Carrier")
+        } footer: {
+            if let footer = carrier.footer() {
+                Text(footer).accessibilityIdentifier("carrier.footer")
+            }
+        }
+        .onAppear { model.measureCarrier() }
+        .onDisappear { model.carrierCardHidden() }
     }
 }
 
@@ -288,9 +477,12 @@ private func deviceCaption(_ peer: WireGuardSetup.Peer, model: Model) -> String 
             return "Paused · monthly cap reached"
         case .guestAccessEnded:
             return "Guest access ended"
+        case .keptOutWithoutVPN:
+            return "Kept out · no VPN"
         }
     }
     var parts: [String] = []
+    if model.needsNewConfig(peer) { parts.append("Needs a new config") }
     if let pass = peer.guestPass {
         if pass.consumedAt != nil {
             parts.append("Guest pass · ends \(Format.dateTime(pass.accessExpiresAt))")

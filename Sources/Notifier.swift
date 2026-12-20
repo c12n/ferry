@@ -66,9 +66,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// Asks once per launch; iOS itself only shows the prompt once ever.
     func requestAuthorization() {
-        guard !asked else { return }
+        requestAuthorization { _ in }
+    }
+
+    /// The same ask, saying whether notifications may post: an approval alert is
+    /// only marked sent once it is actually scheduled (see Model).
+    func requestAuthorization(_ done: @escaping @MainActor (Bool) -> Void) {
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            Task { @MainActor in done(granted) }
+        }
         asked = true
-        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
     func deviceJoined(_ name: String) {
@@ -95,7 +102,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// A device is waiting for approval, with Approve and Deny on the notification.
     /// Time-sensitive, so it arrives through Focus modes: someone is standing there
     /// with a device that doesn't work until it is answered.
-    func approvalRequested(id: UUID, fingerprint: String, name: String) {
+    func approvalRequested(id: UUID, fingerprint: String, name: String,
+                           scheduled: @escaping @MainActor (Bool) -> Void = { _ in }) {
         let content = UNMutableNotificationContent()
         content.title = "A device is waiting for approval"
         content.body = "\(name) connected and is waiting. It can't pass traffic until you approve it."
@@ -104,7 +112,17 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         content.userInfo = ["peerID": id.uuidString, "fingerprint": fingerprint]
         content.interruptionLevel = .timeSensitive
         let request = UNNotificationRequest(identifier: "approval.\(id.uuidString)", content: content, trigger: nil)
-        center.add(request)
+        center.add(request) { error in
+            Task { @MainActor in scheduled(error == nil) }
+        }
+    }
+
+    /// The approval request for a device is answered or gone: its notification goes
+    /// too, delivered and pending, so an old banner can't decide a second time.
+    func removeApproval(id: UUID) {
+        let identifier = "approval.\(id.uuidString)"
+        center.removeDeliveredNotifications(withIdentifiers: [identifier])
+        center.removePendingNotificationRequests(withIdentifiers: [identifier])
     }
 
     /// The monthly cap is close, or reached. `percent` is 80 or 100.

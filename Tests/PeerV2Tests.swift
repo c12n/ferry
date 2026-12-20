@@ -172,4 +172,56 @@ final class PeerV2Tests: XCTestCase {
         XCTAssertTrue(devices.consumeGuestPass(shown.id, at: now))
         XCTAssertNotNil(WireGuardDevices(secrets: secrets).setup.peers[0].guestPass?.consumedAt)
     }
+
+    func testAGuestPassCanBeMadePending() throws {
+        var setup = WireGuardSetup.new()
+        let shown = try XCTUnwrap(setup.addGuestPass(qrExpiresAt: now.addingTimeInterval(600),
+                                                     accessExpiresAt: now.addingTimeInterval(3600),
+                                                     approval: .pending))
+        XCTAssertEqual(setup.peers.first { $0.id == shown.id }?.approval, .pending,
+                       "with approval mode on it waits from the moment it exists")
+    }
+
+    func testConsumingWithApprovalModeTurnsPendingInTheSameEdit() throws {
+        var setup = WireGuardSetup.new()
+        let shown = try XCTUnwrap(setup.addGuestPass(qrExpiresAt: now.addingTimeInterval(600),
+                                                     accessExpiresAt: now.addingTimeInterval(3600)))
+        setup.consumeGuestPass(shown.id, at: now, approvalMode: true)
+        let saved = try XCTUnwrap(setup.peers.first { $0.id == shown.id })
+        XCTAssertNotNil(saved.guestPass?.consumedAt)
+        XCTAssertEqual(saved.approval, .pending)
+    }
+
+    func testDenyAndRemoveIsOneSave() throws {
+        let secrets = InMemorySecrets()
+        let devices = WireGuardDevices(secrets: secrets)
+        let peer = try XCTUnwrap(devices.addGuestPass(qrExpiresAt: now.addingTimeInterval(600),
+                                                      accessExpiresAt: now.addingTimeInterval(3600)))
+        XCTAssertTrue(devices.denyAndRemove(peer.id))
+        let reloaded = WireGuardDevices(secrets: secrets).setup
+        XCTAssertTrue(reloaded.peers.isEmpty)
+        XCTAssertTrue(reloaded.isDenied(peer.publicKey))
+    }
+
+    func testRemovingAtCapacityBringsTheReadyDeviceBack() throws {
+        var setup = WireGuardSetup.new()
+        var last: WireGuardSetup.Peer?
+        while let peer = setup.addPeer(name: "Device") { last = peer }
+        setup.prepareReady()
+        XCTAssertNil(setup.ready, "all addresses taken")
+        setup.removePeer(try XCTUnwrap(last).id)
+        XCTAssertNotNil(setup.ready, "the freed address is the next device's code")
+    }
+
+    func testPruningAtCapacityBringsTheReadyDeviceBack() throws {
+        var setup = WireGuardSetup.new()
+        let pass = try XCTUnwrap(setup.addGuestPass(qrExpiresAt: now.addingTimeInterval(600),
+                                                    accessExpiresAt: now.addingTimeInterval(3600)))
+        while setup.addPeer(name: "Device") != nil {}
+        setup.prepareReady()
+        XCTAssertNil(setup.ready)
+        _ = setup.pruneLapsedGuestPasses(now: now.addingTimeInterval(600))
+        XCTAssertNotNil(setup.ready)
+        XCTAssertTrue(setup.isDenied(pass.publicKey))
+    }
 }

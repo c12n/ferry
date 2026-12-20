@@ -76,6 +76,20 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         session.activate()
     }
 
+    /// Messages sent without a reply handler arrive here, not in the reply
+    /// variant below: a subscribe sent that way was never received, and live
+    /// speeds never started. Both forms are handled the same.
+    nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
+        switch message["cmd"] as? String {
+        case "subscribe":
+            Task { @MainActor in self.subscribed = true }
+        case "unsubscribe":
+            Task { @MainActor in self.subscribed = false }
+        default:
+            break // Stop always carries a reply; it is never handled unanswered
+        }
+    }
+
     nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any],
                              replyHandler: @escaping ([String: Any]) -> Void) {
         switch message["cmd"] as? String {

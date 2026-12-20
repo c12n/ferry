@@ -80,9 +80,10 @@ final class AccessibilityTests: TetherUITestCase {
 
     // MARK: devices and the QR code
 
-    func testQRCodeSectionPassesTheStructuralAudit() throws {
+    func testAddDeviceSheetPassesTheStructuralAudit() throws {
         launch(.noDevices)
-        reveal(element("add.share"))
+        reveal(element("add.open")).tap()
+        XCTAssertTrue(element("add.qr").waitForExistence(timeout: 5))
         try audit(types: structuralAudit)
     }
 
@@ -111,8 +112,7 @@ final class AccessibilityTests: TetherUITestCase {
         launch(.sharing, arguments: accessibilityXL)
         XCTAssertTrue(reveal(element("device.iPad"), maxSwipes: 30).isHittable)
         XCTAssertTrue(reveal(element("device.MacBook"), maxSwipes: 30).isHittable)
-        XCTAssertTrue(reveal(element("add.qr"), maxSwipes: 30).isHittable)
-        XCTAssertTrue(reveal(element("add.share"), maxSwipes: 30).isHittable)
+        XCTAssertTrue(reveal(element("add.open"), maxSwipes: 30).isHittable)
         XCTAssertTrue(reveal(element("add.steps"), maxSwipes: 30).exists)
     }
 

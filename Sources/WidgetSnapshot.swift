@@ -15,9 +15,9 @@ struct WidgetSnapshot: Codable, Equatable {
     var usageToday: UInt64
     var updatedAt: Date
     /// When the app last wrote a snapshot, sharing or not. The Control Center control
-    /// calls sharing "on" only while this is fresh (under 20 seconds): a snapshot from
-    /// a suspended or killed app must not claim Ferry is sharing. Written by the app
-    /// only; snapshots saved before 1.2 have none and read as the distant past.
+    /// calls sharing "on" only while this is fresh (see `isSharingFresh`): a snapshot
+    /// from a suspended or killed app must not claim Ferry is sharing. Written by the
+    /// app only; snapshots saved before 1.2 have none and read as the distant past.
     var heartbeatAt: Date = .distantPast
     /// Devices waiting for approval. Zero before 1.2.
     var waitingCount: Int = 0
@@ -48,6 +48,32 @@ struct WidgetSnapshot: Codable, Equatable {
         updatedAt = try box.decode(Date.self, forKey: .updatedAt)
         heartbeatAt = try box.decodeIfPresent(Date.self, forKey: .heartbeatAt) ?? .distantPast
         waitingCount = try box.decodeIfPresent(Int.self, forKey: .waitingCount) ?? 0
+    }
+
+    /// How old a heartbeat may be and still mean the app is alive: the background
+    /// watcher writes every 15 seconds with 5 seconds of tolerance, plus the round
+    /// itself, so 20 seconds flipped the control off while Ferry was sharing.
+    static let heartbeatFreshFor: TimeInterval = 45
+
+    /// Sharing, on a heartbeat fresh enough to trust. A heartbeat from the future
+    /// (a clock change) is not fresh either.
+    func isSharingFresh(now: Date = Date()) -> Bool {
+        let age = now.timeIntervalSince(heartbeatAt)
+        return isSharing && age >= 0 && age < Self.heartbeatFreshFor
+    }
+
+    /// This snapshot as a surface should show it at `now`: once the heartbeat is
+    /// stale the app may be gone, so sharing, counts and speeds no longer claim
+    /// anything. Usage today stays: it is a total, not a live claim.
+    func staleAdjusted(now: Date = Date()) -> WidgetSnapshot {
+        guard isSharing, !isSharingFresh(now: now) else { return self }
+        var out = self
+        out.isSharing = false
+        out.connectedDevices = 0
+        out.downSpeed = 0
+        out.upSpeed = 0
+        out.waitingCount = 0
+        return out
     }
 }
 
@@ -85,8 +111,14 @@ enum ControlRequestStore {
 }
 
 enum WidgetSnapshotStore {
-    /// The App Group both targets declare in their entitlements.
-    static let appGroup = "group.com.c12n.tether"
+    /// The App Group both targets declare in their entitlements:
+    /// group.<the app's bundle ID>, from FerryAppGroup in this bundle's
+    /// Info.plist, so a build under another bundle ID asks for its own group.
+    /// The default is Ferry's group, for a bundle without the key.
+    static var appGroup: String {
+        Bundle.main.object(forInfoDictionaryKey: "FerryAppGroup") as? String
+            ?? "group.com.c12n.tether"
+    }
     private static let key = "tether.widgetSnapshot.v1"
 
     /// The group's defaults when the group resolves, else the process's own — see the note

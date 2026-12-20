@@ -28,6 +28,12 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
     @Published var usageToday: UInt64 = 0
     @Published var waiting = 0
     @Published var stopping = false
+    /// The screen wants live speeds: re-asked whenever the session activates or
+    /// the phone becomes reachable, since the first ask can land before either.
+    private var wantsLive = false
+    /// The newest status applied, by the phone's timestamp: an older context
+    /// delivered late must not overwrite a newer one.
+    private var appliedAt: TimeInterval = 0
 
     override init() {
         super.init()
@@ -40,13 +46,22 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
     }
 
     func subscribeLive() {
-        guard WCSession.default.isReachable else { return }
-        WCSession.default.sendMessage(["cmd": "subscribe"], replyHandler: nil, errorHandler: nil)
+        wantsLive = true
+        askLive()
     }
 
     func unsubscribeLive() {
+        wantsLive = false
         guard WCSession.default.isReachable else { return }
-        WCSession.default.sendMessage(["cmd": "unsubscribe"], replyHandler: nil, errorHandler: nil)
+        WCSession.default.sendMessage(["cmd": "unsubscribe"], replyHandler: { _ in }, errorHandler: nil)
+    }
+
+    /// With a reply handler, so the phone's reply-variant delegate receives it
+    /// too; the phone also handles the no-reply form.
+    private func askLive() {
+        guard wantsLive, WCSession.default.activationState == .activated,
+              WCSession.default.isReachable else { return }
+        WCSession.default.sendMessage(["cmd": "subscribe"], replyHandler: { _ in }, errorHandler: nil)
     }
 
     func stop() {
@@ -63,6 +78,10 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
     }
 
     private func apply(_ context: [String: Any]) {
+        if let at = (context["at"] as? NSNumber)?.doubleValue {
+            guard at >= appliedAt else { return }
+            appliedAt = at
+        }
         sharing = context["sharing"] as? Bool ?? sharing
         devices = context["devices"] as? Int ?? devices
         downSpeed = context["down"] as? Double ?? downSpeed
@@ -71,7 +90,13 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
         waiting = context["waiting"] as? Int ?? waiting
     }
 
-    nonisolated func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState, error: Error?) {}
+    nonisolated func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState, error: Error?) {
+        Task { @MainActor in self.askLive() }
+    }
+
+    nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
+        Task { @MainActor in self.askLive() }
+    }
 
     nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
         Task { @MainActor in self.apply(applicationContext) }

@@ -75,7 +75,9 @@ enum SessionSummary {
 
     /// A duration the way a person says it: "45 min", "2 h 5 min", "1 d 3 h".
     static func durationText(_ seconds: TimeInterval) -> String {
-        let minutes = Int(seconds / 60)
+        // Clamped: a damaged record's times can be centuries apart, and the
+        // conversion must not trap on the way to a summary.
+        let minutes = Int(min(max(seconds, 0) / 60, 60 * 24 * 366 * 100))
         if minutes < 60 { return "\(max(minutes, 1)) min" }
         let hours = minutes / 60, mins = minutes % 60
         if hours < 24 { return mins > 0 ? "\(hours) h \(mins) min" : "\(hours) h" }

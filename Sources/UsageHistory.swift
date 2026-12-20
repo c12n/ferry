@@ -23,6 +23,12 @@ struct UsageHistory: Codable, Equatable {
     var legacy: [String: DeviceUsage] = [:]
     /// Each device's last known name, so a removed device's rows still read well.
     var names: [String: String] = [:]
+    /// The 1.1.x totals have been seeded into this history. Kept in the file
+    /// itself, so it is saved in the same atomic write as the seeded rows: a
+    /// separate flag could be set when the save had failed (seeding skipped for
+    /// good), or lost when the save had worked (seeding twice). Nil in a file
+    /// from before the marker existed; Model falls back to the old flag there.
+    var seededFromTracker: Bool?
 
     var isEmpty: Bool { days.isEmpty && legacy.isEmpty }
 
@@ -90,33 +96,65 @@ struct UsageHistory: Codable, Equatable {
 
     /// Folds days older than the window into `legacy` and drops them, so all-time
     /// totals are unchanged and only the per-day detail goes.
-    mutating func prune(keepingDays: Int, now: Date, calendar: Calendar = .current) {
+    mutating func prune(keepingDays: Int, now: Date, calendar: Calendar = UsageTracker.calendar) {
         guard keepingDays > 0,
               let cutoff = calendar.date(byAdding: .day, value: -(keepingDays - 1), to: calendar.startOfDay(for: now)) else { return }
         let cutoffDay = UsageTracker.stamp(for: cutoff, calendar: calendar)
-        for day in days.keys.filter({ $0 < cutoffDay }) {
+        // Only real Gregorian day keys are ever folded: a key from another
+        // calendar system (written before day keys were pinned to Gregorian)
+        // must not compare as centuries old and lose its detail here.
+        for day in days.keys.filter({ UsageTracker.isDayKey($0) && $0 < cutoffDay }) {
             for (peer, usage) in days[day] ?? [:] { legacy[peer, default: DeviceUsage()] += usage }
             days[day] = nil
         }
     }
 
     /// The 1.1.x usage (session/today/all-time totals in UserDefaults, keyed by
-    /// public key) as a history: today's counts go into today's bucket, and what's
-    /// left of all-time goes to `legacy`, marked as before per-day records existed.
-    /// `keyToPeer` maps the old keys to peer UUIDs; an unmapped key keeps its old
-    /// key as its id, so nothing is lost even for a device that's already gone.
+    /// public key) as a history: the saved day's counts go into that day's
+    /// bucket, and what's left of all-time goes to `legacy`, marked as before
+    /// per-day records existed. The day is the tracker's own `dayStamp`, never
+    /// the upgrade day: filing Dec 31's usage under Jan 2 put it in the wrong
+    /// billing cycle. A stamp that isn't a real Gregorian day key can't be
+    /// dated, so its counts go to `legacy` with the rest, outside every cycle.
+    /// `keyToPeer` maps the old keys to peer UUIDs and `names` carries each
+    /// device's name over; an unmapped key keeps its old key as its id, so
+    /// nothing is lost even for a device that's already gone.
     static func migrating(from tracker: UsageTracker, keyToPeer: [String: String],
-                          now: Date, calendar: Calendar = .current) -> UsageHistory {
+                          names: [String: String] = [:]) -> UsageHistory {
         var history = UsageHistory()
-        let today = UsageTracker.stamp(for: now, calendar: calendar)
+        let stamp = UsageTracker.isDayKey(tracker.dayStamp) ? tracker.dayStamp : nil
         for key in tracker.recordedKeys {
             let peer = keyToPeer[key] ?? key
-            let todayUsage = tracker.todayUsage(for: key)
-            let before = tracker.allTimeUsage(for: key).saturatingSubtract(todayUsage)
-            if todayUsage.total > 0 { history.days[today, default: [:]][peer] = todayUsage }
+            let dayUsage = tracker.todayUsage(for: key)
+            var before = tracker.allTimeUsage(for: key).saturatingSubtract(dayUsage)
+            if let stamp {
+                if dayUsage.total > 0 { history.days[stamp, default: [:]][peer] = dayUsage }
+            } else {
+                before += dayUsage
+            }
             if before.total > 0 { history.legacy[peer] = before }
+            if let name = names[key] { history.names[peer] = name }
         }
+        history.seededFromTracker = true
         return history
+    }
+
+    /// Another history's rows added into this one, saturating. Used when a
+    /// history that couldn't be read at launch becomes readable after deltas
+    /// were already recorded into an empty one: neither side is lost.
+    mutating func merge(_ other: UsageHistory) {
+        for (day, perPeer) in other.days {
+            for (peer, usage) in perPeer where usage.total > 0 {
+                days[day, default: [:]][peer, default: DeviceUsage()] += usage
+            }
+        }
+        for (peer, usage) in other.legacy where usage.total > 0 {
+            legacy[peer, default: DeviceUsage()] += usage
+        }
+        for (peer, name) in other.names where names[peer] == nil {
+            names[peer] = name
+        }
+        if seededFromTracker == nil { seededFromTracker = other.seededFromTracker }
     }
 }
 
@@ -139,17 +177,64 @@ enum UsageHistoryStore {
         return base.appendingPathComponent("usage-history.json")
     }
 
-    static func load(from url: URL = defaultURL()) -> UsageHistory {
-        guard let data = try? Data(contentsOf: url),
-              let saved = try? JSONDecoder().decode(UsageHistory.self, from: data) else {
-            return UsageHistory()
-        }
-        return saved
+    /// What a load found. Missing and unreadable used to look the same (an
+    /// empty history), so a launch before the first unlock, when the file
+    /// can't be read, was followed by a save that replaced the whole record
+    /// with the new session's rows. The caller keeps recording into memory
+    /// while unreadable and retries; nothing is saved over it meanwhile.
+    enum Load {
+        case missing
+        case loaded(UsageHistory)
+        /// The file is there but can't be read now (locked since a restart,
+        /// say). Retry after the first unlock; never save over it.
+        case unreadable
+        /// The file reads but doesn't decode. It has been moved aside, so a
+        /// fresh history can start without destroying the evidence.
+        case corrupt
     }
 
-    static func save(_ history: UsageHistory, to url: URL = defaultURL()) {
-        guard let data = try? JSONEncoder().encode(history) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    static func loadResult(from url: URL = defaultURL(),
+                           protectedDataAvailable: Bool = true) -> Load {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            // Before the first unlock the container can look empty while the
+            // file is really there: that is unreadable, not missing.
+            return protectedDataAvailable ? .missing : .unreadable
+        }
+        guard let data = try? Data(contentsOf: url) else { return .unreadable }
+        guard let saved = try? JSONDecoder().decode(UsageHistory.self, from: data) else {
+            // Keep the damaged file beside the new one, once: overwriting it
+            // would destroy the only copy of whatever it held.
+            let aside = url.deletingPathExtension().appendingPathExtension("corrupt.json")
+            if !FileManager.default.fileExists(atPath: aside.path) {
+                try? FileManager.default.moveItem(at: url, to: aside)
+            }
+            return .corrupt
+        }
+        return .loaded(saved)
+    }
+
+    static func load(from url: URL = defaultURL()) -> UsageHistory {
+        if case .loaded(let history) = loadResult(from: url) { return history }
+        return UsageHistory()
+    }
+
+    /// True when the history is on disk. A failed save used to be discarded,
+    /// so a migration was marked done and dirtiness cleared over bytes that
+    /// were never written; callers now keep both until this returns true.
+    @discardableResult
+    static func save(_ history: UsageHistory, to url: URL = defaultURL()) -> Bool {
+        guard let data = try? JSONEncoder().encode(history) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            #if os(iOS)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            #else
+            try data.write(to: url, options: [.atomic])
+            #endif
+            return true
+        } catch {
+            return false
+        }
     }
 }

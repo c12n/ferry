@@ -34,4 +34,47 @@ final class KeepAlivePolicyTests: XCTestCase {
         XCTAssertEqual(KeepAlivePolicy.watchInterval(sceneActive: true).every, .seconds(5))
         XCTAssertEqual(KeepAlivePolicy.watchInterval(sceneActive: false).every, .seconds(15))
     }
+
+    func testAudioEventsRestartTheSoundOnlyWhileStarted() {
+        XCTAssertEqual(KeepAlivePolicy.restart(after: .interruptionBegan, started: true), .holdOn)
+        XCTAssertEqual(KeepAlivePolicy.restart(after: .interruptionEnded, started: true), .holdOn)
+        XCTAssertEqual(KeepAlivePolicy.restart(after: .mediaServicesLost, started: true), .holdOn)
+        XCTAssertEqual(KeepAlivePolicy.restart(after: .mediaServicesReset, started: true), .rebuild)
+        XCTAssertNil(KeepAlivePolicy.restart(after: .mediaServicesReset, started: false),
+                     "an event never brings back a sound that was meant to stop")
+        XCTAssertNil(KeepAlivePolicy.restart(after: .interruptionEnded, started: false))
+    }
+
+    @MainActor
+    func testTheRetryLoopTriesUntilTheSoundPlays() {
+        var starts = 0
+        var logs: [String] = []
+        var done = false
+        var later: [() -> Void] = []
+        let retry = KeepAliveRetry(
+            start: { starts += 1 },
+            sounding: { starts >= 3 },
+            after: { _, work in later.append(work) },
+            log: { logs.append($0) },
+            done: { done = true })
+        retry.run(after: .interruptionEnded) { true }
+        XCTAssertEqual(starts, 1)
+        XCTAssertFalse(done)
+        later.removeFirst()()
+        XCTAssertEqual(starts, 2)
+        later.removeFirst()()
+        XCTAssertEqual(starts, 3)
+        XCTAssertTrue(done)
+        XCTAssertEqual(logs, ["keep-alive sound back after the interruption, 3 tries"])
+    }
+
+    @MainActor
+    func testAStaleRetryDoesNothing() {
+        var starts = 0
+        let retry = KeepAliveRetry(
+            start: { starts += 1 }, sounding: { false },
+            after: { _, _ in }, log: { _ in }, done: {})
+        retry.run(after: .mediaServicesLost) { false }
+        XCTAssertEqual(starts, 0, "a try left over from an earlier hold stops")
+    }
 }

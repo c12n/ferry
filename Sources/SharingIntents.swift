@@ -8,10 +8,13 @@ import Foundation
 // SharingControlApp.swift and Widgets/SharingControlWidget.swift). The extension
 // never links the Go framework.
 //
-// Both conform to AudioPlaybackIntent: Ferry keeps itself alive with silent audio,
+// All conform to AudioPlaybackIntent: Ferry keeps itself alive with silent audio,
 // and an intent that declares audio playback is what lets iOS keep the app running
-// after the intent finishes. Start also conforms to LiveActivityIntent, so starting
-// from a control may start the Live Activity.
+// after the intent finishes. All conform to LiveActivityIntent too, so iOS runs
+// them in the app's process, launched in the background if needed, where
+// SharingControl does the real start or stop: compiled into the widget extension
+// for its buttons and the control, they are never meant to run there, where
+// SharingControl could only leave a request for an app that may be suspended.
 
 struct StartSharingIntent: AppIntent, AudioPlaybackIntent, LiveActivityIntent {
     static var title: LocalizedStringResource = "Start Ferry"
@@ -23,7 +26,7 @@ struct StartSharingIntent: AppIntent, AudioPlaybackIntent, LiveActivityIntent {
     }
 }
 
-struct StopSharingIntent: AppIntent, AudioPlaybackIntent {
+struct StopSharingIntent: AppIntent, AudioPlaybackIntent, LiveActivityIntent {
     static var title: LocalizedStringResource = "Stop Ferry"
     static var description = IntentDescription("Stops sharing now. Personal Hotspot stays on; Ferry just stops passing traffic.")
 
@@ -37,7 +40,7 @@ struct StopSharingIntent: AppIntent, AudioPlaybackIntent {
 /// off is stopping; the toggle's shown state comes from the App Group snapshot's
 /// heartbeat, not from this intent.
 @available(iOS 18.0, *)
-struct SetSharingIntent: SetValueIntent, AudioPlaybackIntent {
+struct SetSharingIntent: SetValueIntent, AudioPlaybackIntent, LiveActivityIntent {
     static var title: LocalizedStringResource = "Set Ferry Sharing"
 
     @Parameter(title: "Sharing")

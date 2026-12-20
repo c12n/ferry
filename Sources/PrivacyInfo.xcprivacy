@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Ferry's privacy manifest. No tracking and nothing collected: Ferry has no telemetry,
+     no account and no server of its own. The traffic it relays goes where the user's
+     devices send it. The DNS lookups it relays go to the resolver picked in Settings
+     (Cloudflare 1.1.1.1 and 1.0.0.1 by default, or the user's own Control D profile).
+     The diagnostics summary and backups leave the iPhone only when the user shares them.
+     UserDefaults: CA92.1 for the settings, 1C8F.1 for the app group the widgets read.
+     System boot time: 35F9.1, the Go runtime's clock (mach_absolute_time), for timers
+     and elapsed time. -->
+<plist version="1.0">
+<dict>
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>CA92.1</string>
+				<string>1C8F.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>35F9.1</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

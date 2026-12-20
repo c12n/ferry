@@ -11,8 +11,14 @@ import WidgetKit
 @MainActor
 final class SharingActivity {
     private var activity: Activity<TetherActivityAttributes>?
-    /// The state the widget snapshot and the last Live Activity update both show.
+    /// The state the widget snapshot shows.
     private var shown: TetherActivityAttributes.ContentState?
+    /// The waiting count the snapshot shows, tracked apart from `shown`: the Live
+    /// Activity's state has no waiting count, and a change in it alone still has to
+    /// reach the widget.
+    private var shownWaiting: Int?
+    /// Orphans from an earlier run are reconciled on the first update, once.
+    private var reconciled = false
     private var lastActivityPush = Date.distantPast
     private let activityPushInterval: TimeInterval = 30
 
@@ -23,12 +29,15 @@ final class SharingActivity {
         let state = TetherActivityAttributes.ContentState(
             isSharing: sharing, connectedDevices: connectedDevices,
             downSpeed: downSpeed, upSpeed: upSpeed, usageToday: usageToday)
-        let changed = state != shown
+        reconcileOrphans(sharing: sharing)
+        let changed = state != shown || waitingCount != shownWaiting
         // The snapshot is also the control's heartbeat: it is rewritten at least every
         // 10 seconds while the app runs, so a fresh one means the app is alive now.
         let heartbeatDue = lastSnapshotWrite.map { now.timeIntervalSince($0) >= 10 } ?? true
         if changed || heartbeatDue {
+            let sharingChanged = shown?.isSharing != state.isSharing
             shown = state
+            shownWaiting = waitingCount
             lastSnapshotWrite = now
             WidgetSnapshotStore.save(WidgetSnapshot(
                 isSharing: state.isSharing, connectedDevices: state.connectedDevices,
@@ -36,8 +45,11 @@ final class SharingActivity {
                 usageToday: state.usageToday, updatedAt: now,
                 heartbeatAt: now, waitingCount: waitingCount))
             WidgetCenter.shared.reloadAllTimelines()
+            // The control reads the snapshot only when iOS asks it to: a sharing
+            // change reloads it, or it keeps showing the old state.
+            if sharingChanged { reloadControls() }
         }
-        updateActivity(state: state, changed: changed, now: now)
+        updateActivity(state: state, now: now)
     }
 
     /// Ends the Live Activity with the session summary as its final state, left on
@@ -47,11 +59,13 @@ final class SharingActivity {
         var final = finalState
         final.summary = summary
         shown = final
+        shownWaiting = 0
         lastSnapshotWrite = now
         WidgetSnapshotStore.save(WidgetSnapshot(
             isSharing: false, connectedDevices: 0, downSpeed: 0, upSpeed: 0,
             usageToday: final.usageToday, updatedAt: now, heartbeatAt: now, waitingCount: 0))
         WidgetCenter.shared.reloadAllTimelines()
+        reloadControls()
         guard let ending = activity else { return }
         activity = nil
         lastPushedState = nil
@@ -61,14 +75,45 @@ final class SharingActivity {
 
     private var lastSnapshotWrite: Date?
 
-    private func updateActivity(state: TetherActivityAttributes.ContentState, changed: Bool, now: Date) {
+    private func reloadControls() {
+        if #available(iOS 18.0, *) {
+            ControlCenter.shared.reloadAllControls()
+        }
+    }
+
+    /// A Live Activity from an earlier run (the app was killed while sharing) is
+    /// adopted when sharing goes on, and ended when it doesn't, so it never sits
+    /// frozen beside a new one saying Ferry is sharing.
+    private func reconcileOrphans(sharing: Bool) {
+        guard !reconciled else { return }
+        reconciled = true
+        let existing = Activity<TetherActivityAttributes>.activities
+        guard activity == nil, !existing.isEmpty else { return }
+        if sharing, let first = existing.first {
+            activity = first
+            lastPushedState = first.content.state
+            for extra in existing.dropFirst() {
+                Task { await extra.end(nil, dismissalPolicy: .immediate) }
+            }
+        } else {
+            for orphan in existing {
+                Task { await orphan.end(nil, dismissalPolicy: .immediate) }
+            }
+        }
+    }
+
+    private func updateActivity(state: TetherActivityAttributes.ContentState, now: Date) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         if state.isSharing {
-            let content = ActivityContent(state: state, staleDate: nil)
+            // A stale date past the update throttle and the background cadence: if
+            // the app dies, iOS marks the activity stale instead of leaving a
+            // frozen speed claiming to be live.
+            let content = ActivityContent(state: state, staleDate: now.addingTimeInterval(90))
             if let activity {
-                // A change in who's connected matters at once; a new speed can wait for
-                // the throttle.
-                guard changed else { return }
+                // Compared with what was last pushed, not what the snapshot shows: a
+                // speed that fell to zero inside the throttle is pushed once the
+                // throttle passes, even when nothing changed since.
+                guard state != lastPushedState else { return }
                 let material = lastPushedState.map {
                     $0.isSharing != state.isSharing || $0.connectedDevices != state.connectedDevices
                 } ?? true

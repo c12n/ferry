@@ -76,6 +76,26 @@ func newClientWithMTU(t *testing.T, s *Server, serverPub, priv [32]byte, addr ne
 	return &client{tnet, dev}
 }
 
+// newClientAt is a device with more than one address, like a router whose clients also have IPv6
+// addresses of their own.
+func newClientAt(t *testing.T, s *Server, serverPub, priv [32]byte, addrs ...netip.Addr) *client {
+	tdev, tnet, err := netstack.CreateNetTUN(addrs, nil, MTU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := device.NewDevice(tdev, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "client: "))
+	err = dev.IpcSet(fmt.Sprintf("private_key=%s\npublic_key=%s\nendpoint=127.0.0.1:%d\nallowed_ip=0.0.0.0/0\nallowed_ip=::/0\n",
+		hex.EncodeToString(priv[:]), hex.EncodeToString(serverPub[:]), s.port(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dev.Up(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(dev.Close)
+	return &client{tnet, dev}
+}
+
 // setup starts a server with one device and returns both.
 func setup(t *testing.T) (*Server, *client) { return setupWithMTU(t, MTU) }
 
@@ -83,7 +103,7 @@ func setup(t *testing.T) (*Server, *client) { return setupWithMTU(t, MTU) }
 func setupWithMTU(t *testing.T, mtu int) (*Server, *client) {
 	sPriv, sPub := keyPair(t)
 	cPriv, cPub := keyPair(t)
-	s, err := Start(loopback, 0, sPriv)
+	s, err := Start([]netip.Addr{loopback}, 0, sPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,9 +129,10 @@ func fetchAndShake(t *testing.T, s *Server, c *client, addr string) {
 // the tests dial remote:port and the server's dialer sends it to the test listener on loopback.
 const remote = "198.51.100.7"
 
-func toLoopback(network, address string) (net.Conn, error) {
+func toLoopback(ctx context.Context, network, address string) (net.Conn, error) {
 	_, port, _ := net.SplitHostPort(address)
-	return net.DialTimeout(network, net.JoinHostPort("127.0.0.1", port), 5*time.Second)
+	d := net.Dialer{Timeout: 5 * time.Second}
+	return d.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
 }
 
 // viaLoopback points the server's TCP dials and UDP sends for remote at loopback, and labels
@@ -249,7 +270,7 @@ func TestADeviceWithTheOldMTUStillDownloads(t *testing.T) {
 func TestAnUnknownKeyGetsNothing(t *testing.T) {
 	sPriv, sPub := keyPair(t)
 	cPriv, cPub := keyPair(t)
-	s, err := Start(loopback, 0, sPriv)
+	s, err := Start([]netip.Addr{loopback}, 0, sPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +334,7 @@ func TestParsePeers(t *testing.T) {
 func TestCloseDuringUDPTrafficReturns(t *testing.T) {
 	sPriv, sPub := keyPair(t)
 	cPriv, cPub := keyPair(t)
-	s, err := Start(loopback, 0, sPriv)
+	s, err := Start([]netip.Addr{loopback}, 0, sPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -525,7 +546,8 @@ func TestARemovedDeviceIsNotConnected(t *testing.T) {
 }
 
 func TestOneWayUDPOutlivesTheQuietDirection(t *testing.T) {
-	s := &Server{fromNet: func(a netip.AddrPort) netip.AddrPort { return a }}
+	s := &Server{fromNet: func(a netip.AddrPort) netip.AddrPort { return a }, now: time.Now, after: afterFunc}
+	s.local.Store(&map[netip.Addr]struct{}{})
 	conn, err := net.ListenUDP("udp4", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -547,7 +569,8 @@ func TestOneWayUDPOutlivesTheQuietDirection(t *testing.T) {
 // A DNS lookup uses a new port every time, so its cone goes after dnsIdle, not a minute later.
 func TestALookupFlowEndsSooner(t *testing.T) {
 	ended := func(dnsOnly bool) bool {
-		s := &Server{fromNet: func(a netip.AddrPort) netip.AddrPort { return a }}
+		s := &Server{fromNet: func(a netip.AddrPort) netip.AddrPort { return a }, now: time.Now, after: afterFunc}
+		s.local.Store(&map[netip.Addr]struct{}{})
 		conn, err := net.ListenUDP("udp4", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -708,7 +731,7 @@ func TestReplyPacketsAreValidIPv4(t *testing.T) {
 }
 
 func TestTheBindsEndpointsAndOptions(t *testing.T) {
-	b := &hostBind{host: loopback}
+	b := &hostBind{hosts: []netip.Addr{loopback}}
 	ep, err := b.ParseEndpoint("127.0.0.1:51820")
 	if err != nil {
 		t.Fatal(err)
@@ -774,7 +797,7 @@ func TestTheQueueHoldsABurstFromTheStack(t *testing.T) {
 func setupRouter(t *testing.T, lan netip.Addr) (*Server, *client) {
 	sPriv, sPub := keyPair(t)
 	cPriv, cPub := keyPair(t)
-	s, err := Start(loopback, 0, sPriv)
+	s, err := Start([]netip.Addr{loopback}, 0, sPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -871,7 +894,7 @@ func twoRouters(t *testing.T) (s *Server, a, b netip.Addr, cb *client, target st
 	sPriv, sPub := keyPair(t)
 	aPriv, aPub := keyPair(t)
 	bPriv, bPub := keyPair(t)
-	s, err := Start(loopback, 0, sPriv)
+	s, err := Start([]netip.Addr{loopback}, 0, sPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -924,7 +947,7 @@ func TestRemovingTheRouterLocksItsClientsOut(t *testing.T) {
 	sPriv, sPub := keyPair(t)
 	cPriv, cPub := keyPair(t)
 	_, otherPub := keyPair(t)
-	s, err := Start(loopback, 0, sPriv)
+	s, err := Start([]netip.Addr{loopback}, 0, sPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1039,13 +1062,29 @@ func TestRoutedNetsLeaveTheTunnelOut(t *testing.T) {
 }
 
 func TestARoutersIPv6ClientsGoThroughTheTunnel(t *testing.T) {
-	s, c := setupRouter(t, netip.MustParseAddr("fd12::20"))
-	_, port, _ := net.SplitHostPort(tcpServer(t, 20_000))
+	sPriv, sPub := keyPair(t)
+	cPriv, cPub := keyPair(t)
+	s, err := Start([]netip.Addr{loopback}, 0, sPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	viaLoopback(s)
+	if err := s.SetPeers([]Peer{{PublicKey: cPub, Address: netip.MustParseAddr("10.7.0.2")}}); err != nil {
+		t.Fatal(err)
+	}
+	// The router earns the role by sending IPv4 for its clients; their IPv6 then goes through too.
+	c := newClientAt(t, s, sPub, cPriv, netip.MustParseAddr("192.168.4.20"), netip.MustParseAddr("fd12::20"))
+	target := tcpServer(t, 20_000)
+	if _, err := fetch(t, c, target); err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(target)
 	n, err := fetch(t, c, net.JoinHostPort("2001:db8::7", port))
 	if err != nil || n != 20_000 {
 		t.Fatalf("got %d bytes, %v", n, err)
 	}
-	if st := s.Stats(); st.Down != 20_000 {
+	if st := s.Stats(); st.Down != 40_000 {
 		t.Fatalf("counted down %d, want the IPv6 client's traffic in the totals", st.Down)
 	}
 }
@@ -1054,7 +1093,7 @@ func TestARemovedDevicesAddressDoesntFallToTheRouter(t *testing.T) {
 	sPriv, sPub := keyPair(t)
 	rPriv, rPub := keyPair(t)
 	dPriv, dPub := keyPair(t)
-	s, err := Start(loopback, 0, sPriv)
+	s, err := Start([]netip.Addr{loopback}, 0, sPriv)
 	if err != nil {
 		t.Fatal(err)
 	}

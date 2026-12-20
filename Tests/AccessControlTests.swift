@@ -71,4 +71,66 @@ final class AccessControlTests: XCTestCase {
         XCTAssertEqual(parts.day, 9, "the spring-forward day still ends at the next midnight")
         XCTAssertEqual(parts.hour, 0)
     }
+
+    // MARK: enforcement, every restriction at once
+
+    private func enforcement(approval: WireGuardSetup.Approval = .approved, pausedUntil: Date? = nil,
+                             expiresAt: Date? = nil, guestPass: WireGuardSetup.GuestPass? = nil,
+                             capBytes: UInt64? = nil, usedToday: UInt64 = 0,
+                             monthlyCapReached: Bool = false, keptOutWithoutVPN: Bool = false,
+                             revokedUnsaved: Bool = false) -> AccessControl.Enforcement {
+        AccessControl.enforcement(approval: approval, pausedUntil: pausedUntil, expiresAt: expiresAt,
+                                  guestPass: guestPass, capBytes: capBytes, usedToday: usedToday,
+                                  monthlyCapReached: monthlyCapReached, now: now,
+                                  keptOutWithoutVPN: keptOutWithoutVPN, revokedUnsaved: revokedUnsaved)
+    }
+
+    func testAPauseDoesNotHideACap() {
+        let until = now.addingTimeInterval(900)
+        let e = enforcement(pausedUntil: until, capBytes: 1_000, usedToday: 1_000)
+        XCTAssertEqual(e.pausedUntil, Int64(until.timeIntervalSince1970))
+        XCTAssertTrue(e.blockedNow, "the cap is enforced during the pause, not after it")
+        let monthly = enforcement(pausedUntil: until, monthlyCapReached: true)
+        XCTAssertTrue(monthly.blockedNow)
+        XCTAssertGreaterThan(monthly.pausedUntil, 0)
+    }
+
+    func testAPauseRoundsUpToTheNextSecond() {
+        let until = now.addingTimeInterval(900.4)
+        XCTAssertEqual(enforcement(pausedUntil: until).pausedUntil,
+                       Int64(until.timeIntervalSince1970.rounded(.up)))
+        XCTAssertEqual(enforcement(pausedUntil: now).pausedUntil, 0, "a pause ending now is over")
+    }
+
+    func testPendingIsNoForwardAndStillBlockedByCaps() {
+        let e = enforcement(approval: .pending, capBytes: 1, usedToday: 1)
+        XCTAssertTrue(e.noForward)
+        XCTAssertTrue(e.blockedNow)
+        XCTAssertFalse(enforcement().noForward)
+        XCTAssertFalse(enforcement().blockedNow)
+    }
+
+    func testAGuestExpiryBlocksWithoutRemoval() {
+        XCTAssertTrue(enforcement(expiresAt: now).blockedNow)
+        XCTAssertFalse(enforcement(expiresAt: now.addingTimeInterval(60)).blockedNow)
+    }
+
+    func testGuestPassDatesBlockInBothStates() {
+        let unused = WireGuardSetup.GuestPass(qrExpiresAt: now, accessExpiresAt: now.addingTimeInterval(3600),
+                                              consumedAt: nil)
+        XCTAssertTrue(enforcement(guestPass: unused).blockedNow, "an unused code past its deadline is blocked, pruned or not")
+        let used = WireGuardSetup.GuestPass(qrExpiresAt: now.addingTimeInterval(-3600),
+                                            accessExpiresAt: now, consumedAt: now.addingTimeInterval(-3500))
+        XCTAssertTrue(enforcement(guestPass: used).blockedNow)
+        let live = WireGuardSetup.GuestPass(qrExpiresAt: now.addingTimeInterval(600),
+                                            accessExpiresAt: now.addingTimeInterval(3600), consumedAt: nil)
+        XCTAssertFalse(enforcement(guestPass: live).blockedNow)
+    }
+
+    func testKeptOutAndRevokedUnsavedBlock() {
+        XCTAssertTrue(enforcement(keptOutWithoutVPN: true).blockedNow)
+        XCTAssertTrue(enforcement(revokedUnsaved: true).blockedNow)
+        XCTAssertTrue(enforcement(pausedUntil: .distantFuture, keptOutWithoutVPN: true).blockedNow,
+                      "the VPN wait is not hidden by a pause either")
+    }
 }
