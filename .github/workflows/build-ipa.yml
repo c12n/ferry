@@ -57,7 +57,7 @@ jobs:
           # swift test links the macOS slice of TetherWG.xcframework (for
           # WireGuardServer.swift), so the framework is built first, the same
           # build xcodegen would run as its preGenCommand.
-          scripts/build-wireguard.sh
+          bash scripts/build-wireguard.sh
           # The TetherCore tests must pass before any app build: billing cycle
           # math, the blocked-check truth table, CSV escaping, backup validation,
           # migration, and the rest. A failure here fails the whole build.
